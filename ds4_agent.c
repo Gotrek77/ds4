@@ -4,6 +4,7 @@
 #include "ds4_gpu_args.h"
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
+#include "ds4_skills.h"
 #include "ds4_prompt_prefix.h"
 #include "ds4_tp.h"
 #include "ds4_web.h"
@@ -89,6 +90,7 @@ typedef struct {
     const char *gpu_vram_arg;
     const char *gpu_devices_arg;
     const char *chdir_path;
+    const char *skills_dir;
     bool non_interactive;
     bool edit_upto;
 } agent_config;
@@ -132,6 +134,19 @@ typedef struct {
         AGENT_HINTS_UNKNOWN,
     } applied;
 } agent_hints;
+
+/* Skills injected into one user message and retired after its turn.  The
+ * snapshot holds the session just before the message; retiring restores it
+ * and replays the turn with the plain message, so the skill text never stays
+ * in the context of later turns. */
+typedef struct {
+    bool active;
+    ds4_session_snapshot snap;
+    ds4_tokens prefix;     /* transcript[0..prefix.len) at injection */
+    ds4_tokens injected;   /* the user message with its skills */
+    ds4_tokens plain;      /* the same message without them */
+    char names[256];
+} agent_skill_turn;
 
 typedef struct {
     ds4_engine *engine;
@@ -193,6 +208,10 @@ typedef struct {
     agent_bash_job *bash_jobs;
     int next_bash_job_id;
     bool raw_mode_needs_restore;
+    ds4_skill_index skills;   /* read-only after init */
+    char *skills_dir;
+    char *skill_forced;       /* /skill NAME for the next user message; mu */
+    agent_skill_turn skill_turn;
 } agent_worker;
 
 static unsigned agent_next_prefill_label(void);
@@ -638,6 +657,8 @@ static bool agent_slash_command_known(const char *cmd) {
            agent_slash_command_with_args(cmd, "/think") ||
            agent_slash_command_with_args(cmd, "/steer") ||
            agent_slash_command_with_args(cmd, "/hints") ||
+           agent_slash_command_with_args(cmd, "/skills") ||
+           agent_slash_command_with_args(cmd, "/skill") ||
            agent_slash_command_with_args(cmd, "/switch") ||
            agent_slash_command_with_args(cmd, "/del") ||
            agent_slash_command_with_args(cmd, "/strip") ||
@@ -816,6 +837,8 @@ static agent_config parse_options(int argc, char **argv) {
             c.gen.raw_prompt = true;
         } else if (!strcmp(arg, "--edit-upto")) {
             c.edit_upto = true;
+        } else if (!strcmp(arg, "--skills")) {
+            c.skills_dir = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "-sys") || !strcmp(arg, "--system")) {
             c.gen.system = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--trace")) {
@@ -7508,6 +7531,68 @@ static void agent_test_assert(bool cond, const char *expr,
 #define AGENT_TEST_ASSERT(expr) \
     agent_test_assert((expr), #expr, __FILE__, __LINE__)
 
+static char *agent_skills_compose(agent_worker *w, const char *user_text,
+                                  char *names, size_t names_len);
+
+static void agent_test_write_file(const char *dir, const char *name, const char *text) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *fp = fopen(path, "wb");
+    AGENT_TEST_ASSERT(fp != NULL);
+    if (!fp) return;
+    fputs(text, fp);
+    fclose(fp);
+}
+
+static void test_agent_skills_compose(void) {
+    char dir[] = "/tmp/ds4-agent-skills-XXXXXX";
+    if (!mkdtemp(dir)) {
+        AGENT_TEST_ASSERT(!"mkdtemp");
+        return;
+    }
+    agent_test_write_file(dir, "deploy.md",
+        "---\nname: deploy\ndescription: Ship a release to production\n---\nRun the checklist.\n");
+    agent_test_write_file(dir, "review.md",
+        "---\nname: review\ndescription: Review code changes\n---\nRead the diff first.\n");
+    agent_worker w;
+    memset(&w, 0, sizeof(w));
+    pthread_mutex_init(&w.mu, NULL);
+    char err[128], names[256];
+    AGENT_TEST_ASSERT(ds4_skills_load(&w.skills, dir, err, sizeof(err)) == 2);
+
+    char *t = agent_skills_compose(&w, "hello there", names, sizeof(names));
+    AGENT_TEST_ASSERT(t == NULL && names[0] == '\0');
+
+    t = agent_skills_compose(&w, "deploy the build", names, sizeof(names));
+    AGENT_TEST_ASSERT(t && !strcmp(t,
+        "<skill name=\"deploy\">\nRun the checklist.\n</skill>\n\ndeploy the build"));
+    AGENT_TEST_ASSERT(!strcmp(names, "deploy"));
+    free(t);
+
+    /* A forced skill comes first and is consumed; a matched one follows. */
+    w.skill_forced = xstrdup("REVIEW");
+    t = agent_skills_compose(&w, "deploy now", names, sizeof(names));
+    AGENT_TEST_ASSERT(t && !strncmp(t, "<skill name=\"review\">", 21) &&
+                      strstr(t, "<skill name=\"deploy\">") && strstr(t, "</skill>\n\ndeploy now"));
+    AGENT_TEST_ASSERT(!strcmp(names, "review, deploy"));
+    AGENT_TEST_ASSERT(w.skill_forced == NULL);
+    free(t);
+
+    /* Forcing a skill the message also selects injects it once. */
+    w.skill_forced = xstrdup("deploy");
+    t = agent_skills_compose(&w, "deploy now", names, sizeof(names));
+    AGENT_TEST_ASSERT(t && !strcmp(names, "deploy") &&
+                      strstr(strstr(t, "<skill") + 1, "<skill") == NULL);
+    free(t);
+
+    ds4_skills_free(&w.skills);
+    pthread_mutex_destroy(&w.mu);
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/deploy.md", dir); unlink(path);
+    snprintf(path, sizeof(path), "%s/review.md", dir); unlink(path);
+    rmdir(dir);
+}
+
 static void test_agent_edit_upto_tail_newline_is_not_part_of_anchor(void) {
     const char *data =
         "CFLAGS = -Wall -Wextra -g\n"
@@ -8157,6 +8242,7 @@ static void test_agent_hints_state(void) {
 
 static void ds4_agent_unit_tests_run(void) {
     test_agent_hints_state();
+    test_agent_skills_compose();
     test_agent_edit_upto_tail_newline_is_not_part_of_anchor();
     test_agent_edit_upto_requires_tail_after_newline_strip();
     test_agent_cache_rejects_impossible_lengths();
@@ -10288,6 +10374,177 @@ static void worker_set_greedy_sampling(agent_worker *w, bool greedy) {
 /* Run one user turn until the assistant stops or returns a tool call.  Tool
  * results are appended to the transcript and the loop continues, which gives
  * the model native DSML tool iteration without a client/server protocol. */
+/* =========================================================================
+ * Skills.
+ * =========================================================================
+ *
+ * The catalog lives on disk (ds4_skills.h) and only its index is in memory.
+ * For each user message up to AGENT_SKILLS_PER_TURN skills are chosen, by
+ * /skill or by matching the message against the index, and their text is
+ * placed in front of the message.  The catalog itself never enters the
+ * context.
+ *
+ * A skill is wanted for the turn that asked for it, not for every later one,
+ * so after the turn it is retired: the session is restored to a snapshot
+ * taken just before the message and the turn is replayed with the plain
+ * message.  DeepSeek's compressed caches cannot be truncated in place, which
+ * is why the snapshot is needed; the replay is the turn's own tokens, since
+ * their cache rows were computed while the skill was visible.  A turn longer
+ * than AGENT_SKILL_MAX_REPLAY tokens (long tool output) keeps its skill until
+ * the next compaction instead: replaying it would cost more than the skill
+ * occupies. */
+static void worker_get_status(agent_worker *w, agent_status *status);
+
+#define AGENT_SKILLS_PER_TURN 2
+#define AGENT_SKILL_BODY_MAX (24u * 1024u)
+#define AGENT_SKILL_MAX_REPLAY 4096
+
+static void agent_skill_turn_clear(agent_skill_turn *t) {
+    ds4_session_snapshot_free(&t->snap);
+    ds4_tokens_free(&t->prefix);
+    ds4_tokens_free(&t->injected);
+    ds4_tokens_free(&t->plain);
+    memset(t, 0, sizeof(*t));
+}
+
+static void agent_worker_load_skills(agent_worker *w) {
+    const char *dir = w->cfg->skills_dir;
+    char *fallback = NULL;
+    if (!dir) {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) return;
+        fallback = ds4_kvstore_path_join(home, ".ds4/skills");
+        struct stat st;
+        if (!fallback || stat(fallback, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            free(fallback);
+            return;
+        }
+        dir = fallback;
+    }
+    char err[256];
+    const int n = ds4_skills_load(&w->skills, dir, err, sizeof(err));
+    if (n < 0) fprintf(stderr, "ds4-agent: %s\n", err);
+    else w->skills_dir = fallback ? fallback : xstrdup(dir);
+    if (n < 0) free(fallback);
+}
+
+/* The user message with the turn's skills in front, or NULL when none
+ * applies.  names receives the chosen skill names. */
+static char *agent_skills_compose(agent_worker *w, const char *user_text,
+                                  char *names, size_t names_len) {
+    names[0] = '\0';
+    if (w->skills.n == 0) return NULL;
+    int chosen[AGENT_SKILLS_PER_TURN], n = 0;
+    pthread_mutex_lock(&w->mu);
+    char *forced = w->skill_forced;
+    w->skill_forced = NULL;
+    pthread_mutex_unlock(&w->mu);
+    if (forced) {
+        const int i = ds4_skills_find(&w->skills, forced);
+        if (i >= 0) chosen[n++] = i;
+        free(forced);
+    }
+    int found[AGENT_SKILLS_PER_TURN];
+    const int nf = ds4_skills_select(&w->skills, user_text ? user_text : "",
+                                     found, AGENT_SKILLS_PER_TURN);
+    for (int i = 0; i < nf && n < AGENT_SKILLS_PER_TURN; i++)
+        if (n == 0 || chosen[0] != found[i]) chosen[n++] = found[i];
+    agent_buf b = {0};
+    for (int i = 0; i < n; i++) {
+        const ds4_skill *sk = &w->skills.v[chosen[i]];
+        char *body = ds4_skills_read_body(sk, AGENT_SKILL_BODY_MAX);
+        if (!body) continue;
+        agent_buf_puts(&b, "<skill name=\"");
+        agent_buf_puts(&b, sk->name);
+        agent_buf_puts(&b, "\">\n");
+        agent_buf_puts(&b, body);
+        agent_buf_puts(&b, "\n</skill>\n\n");
+        free(body);
+        const size_t used = strlen(names);
+        snprintf(names + used, names_len - used, "%s%s", used ? ", " : "", sk->name);
+    }
+    if (!b.len) return NULL;
+    agent_buf_puts(&b, user_text ? user_text : "");
+    return agent_buf_take(&b);
+}
+
+static bool agent_worker_append_user_with_skills(agent_worker *w, const char *user_text,
+                                                 char *err, size_t err_len) {
+    agent_skill_turn *t = &w->skill_turn;
+    agent_skill_turn_clear(t);
+    char *text = agent_skills_compose(w, user_text, t->names, sizeof(t->names));
+    if (!text) return agent_worker_append_user(w, user_text, err, err_len);
+
+    /* Image spans are positions in the transcript; keep it fixed under them. */
+    char sync_err[160];
+    bool ephemeral = !w->image_count &&
+        agent_worker_sync_tokens(w, &w->transcript, true, sync_err, sizeof(sync_err)) == 0 &&
+        ds4_session_pos(w->session) == w->transcript.len &&
+        ds4_session_save_snapshot(w->session, &t->snap, sync_err, sizeof(sync_err)) == 0;
+    if (ephemeral) agent_tokens_append_range(&t->prefix, &w->transcript, 0, w->transcript.len);
+    const bool ok = agent_worker_append_user(w, text, err, err_len);
+    free(text);
+    /* Making room may have compacted the transcript under the snapshot. */
+    ephemeral = ephemeral && ok && w->transcript.len > t->prefix.len &&
+        !memcmp(w->transcript.v, t->prefix.v, (size_t)t->prefix.len * sizeof(int));
+    char msg[320];
+    if (ephemeral) {
+        agent_tokens_append_range(&t->injected, &w->transcript, t->prefix.len, w->transcript.len);
+        ds4_chat_append_message(w->engine, &t->plain, "user", user_text ? user_text : "");
+        t->active = true;
+        snprintf(msg, sizeof(msg), "Skills for this turn: %s", t->names);
+    } else {
+        snprintf(msg, sizeof(msg), "Skills kept in context: %s", t->names);
+    }
+    agent_trace(w, "%s", msg);
+    if (ok) agent_publish_system_status(w, msg);
+    if (!t->active) agent_skill_turn_clear(t);
+    return ok;
+}
+
+/* After a completed turn: drop the turn's skills from the context. */
+static void agent_skill_turn_retire(agent_worker *w) {
+    agent_skill_turn *t = &w->skill_turn;
+    if (!t->active) return;
+    t->active = false;
+    agent_status st;
+    worker_get_status(w, &st);
+    const int p = t->prefix.len, u = p + t->injected.len;
+    const bool intact = st.state == AGENT_WORKER_IDLE && !w->image_count &&
+        w->transcript.len >= u &&
+        !memcmp(w->transcript.v, t->prefix.v, (size_t)p * sizeof(int)) &&
+        !memcmp(w->transcript.v + p, t->injected.v, (size_t)t->injected.len * sizeof(int));
+    const int replay = intact ? t->plain.len + (w->transcript.len - u) : 0;
+    if (!intact || replay > AGENT_SKILL_MAX_REPLAY) {
+        char msg[320];
+        snprintf(msg, sizeof(msg), "Skills kept in context until compaction: %s", t->names);
+        agent_trace(w, "%s (intact=%d replay=%d)", msg, intact ? 1 : 0, replay);
+        if (intact) agent_publish_system_status(w, msg);
+        agent_skill_turn_clear(t);
+        return;
+    }
+    ds4_tokens next = {0};
+    agent_tokens_append_range(&next, &w->transcript, 0, p);
+    agent_tokens_append_range(&next, &t->plain, 0, t->plain.len);
+    agent_tokens_append_range(&next, &w->transcript, u, w->transcript.len);
+    char err[160];
+    /* A failed restore leaves an invalid checkpoint: the sync below then
+     * rebuilds the whole transcript, slowly but correctly. */
+    if (ds4_session_load_snapshot(w->session, &t->snap, err, sizeof(err)) != 0) {
+        agent_trace(w, "skill retire: snapshot restore failed: %s", err);
+        ds4_session_invalidate(w->session);
+    }
+    ds4_tokens_free(&w->transcript);
+    w->transcript = next;
+    w->session_dirty = true;
+    const int rc = agent_worker_sync_tokens(w, &w->transcript, true, err, sizeof(err));
+    agent_trace(w, "skill retire: replayed %d tokens rc=%d", replay, rc);
+    if (rc != 0 && rc != DS4_SESSION_SYNC_INTERRUPTED) agent_set_error(w, err);
+    else agent_set_status(w, AGENT_WORKER_IDLE);
+    if (rc == DS4_SESSION_SYNC_INTERRUPTED) worker_clear_interrupt(w);
+    agent_skill_turn_clear(t);
+}
+
 static int worker_run_turn(agent_worker *w, const char *user_text) {
     agent_config *cfg = w->cfg;
     ds4_think_mode think_mode = effective_think_mode(cfg);
@@ -10313,7 +10570,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     agent_worker_append_hints_context(w);
     agent_trace_text(w, "user", user_text ? user_text : "",
                      user_text ? strlen(user_text) : 0);
-    if (!agent_worker_append_user(w, user_text, compact_err, sizeof(compact_err))) {
+    if (!agent_worker_append_user_with_skills(w, user_text, compact_err, sizeof(compact_err))) {
         if (agent_err_is_interrupted(compact_err)) {
             worker_clear_interrupt(w);
             agent_set_status(w, AGENT_WORKER_IDLE);
@@ -11193,10 +11450,12 @@ static void *worker_main(void *arg) {
         w->cmd_text = NULL;
         pthread_mutex_unlock(&w->mu);
 
-        if (w->cfg->gen.raw_prompt)
+        if (w->cfg->gen.raw_prompt) {
             worker_run_raw_prompt(w, cmd);
-        else
+        } else {
             worker_run_turn(w, cmd);
+            agent_skill_turn_retire(w);
+        }
         free(cmd);
         worker_apply_pending_power(w);
         worker_run_deferred_compact(w);
@@ -12620,6 +12879,8 @@ static void runtime_help(void) {
     puts("  /history [N] Show N recent user turns from the current session.");
     puts("  /power N     Set GPU duty cycle percentage, 1..100.");
     puts("  /hints on|off Enable or disable brief programming hints; starts off.");
+    puts("  /skills      List the skills available for automatic selection.");
+    puts("  /skill NAME  Use a skill for the next message, besides any selected.");
     puts("  /steer [F]   Show or set FFN steering for subsequent tokens.");
     puts("  /new         Start a fresh session from the system prompt.");
     puts("  /quit, /exit Exit.");
@@ -12699,6 +12960,7 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
     };
     w->web = ds4_web_create(&web_cfg);
     w->sysprompt_path = ds4_kvstore_path_join(w->cache_dir, "sysprompt.kv");
+    agent_worker_load_skills(w);
     if (cfg->gen.trace_path && cfg->gen.trace_path[0]) {
         w->trace = fopen(cfg->gen.trace_path, "ab");
         if (!w->trace) {
@@ -12726,6 +12988,10 @@ static void agent_worker_free(agent_worker *w) {
     free(w->session_title);
     free(w->legacy_session_path_to_delete);
     free(w->queued_user_drain_text);
+    agent_skill_turn_clear(&w->skill_turn);
+    ds4_skills_free(&w->skills);
+    free(w->skills_dir);
+    free(w->skill_forced);
     if (w->wake_fd[0] >= 0) close(w->wake_fd[0]);
     if (w->wake_fd[1] >= 0) close(w->wake_fd[1]);
     if (w->trace) fclose(w->trace);
@@ -13314,6 +13580,29 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                         agent_wake_locked(&worker);
                         pthread_mutex_unlock(&worker.mu);
                         if (busy) printf("thinking change scheduled after this turn\n");
+                    }
+                } else if (agent_slash_command_with_args(cmd, "/skills")) {
+                    if (worker.skills.n == 0) {
+                        printf("no skills loaded (put them in ~/.ds4/skills or use --skills DIR)\n");
+                    } else {
+                        printf("%d skills from %s:\n", worker.skills.n, worker.skills_dir);
+                        for (int i = 0; i < worker.skills.n; i++)
+                            printf("  %-24s %s\n", worker.skills.v[i].name,
+                                   worker.skills.v[i].description);
+                    }
+                } else if (agent_slash_command_with_args(cmd, "/skill")) {
+                    char *arg = cmd + strlen("/skill");
+                    while (*arg == ' ' || *arg == '\t') arg++;
+                    char *end = arg + strlen(arg);
+                    while (end > arg && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+                    if (!arg[0] || ds4_skills_find(&worker.skills, arg) < 0) {
+                        printf("usage: /skill NAME (see /skills)\n");
+                    } else {
+                        pthread_mutex_lock(&worker.mu);
+                        free(worker.skill_forced);
+                        worker.skill_forced = xstrdup(arg);
+                        pthread_mutex_unlock(&worker.mu);
+                        printf("skill %s will be used for the next message\n", arg);
                     }
                 } else if (agent_slash_command_with_args(cmd, "/hints")) {
                     char *arg = cmd + strlen("/hints");
