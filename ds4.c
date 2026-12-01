@@ -88743,32 +88743,6 @@ static int ds41_sessions_speculate_batch(ds4_decode_item *items, int count, cons
             p[i].tokens[0] = items[i].token;
         }
     }
-    /* Rows a member left unused go to members whose lookup filled its share:
-     * a lookup draft costs nothing to propose and copied text tends to keep
-     * matching past the share. */
-    int unused = DS4_TP_BATCH_MAX_ROWS;
-    for (int i = 0; i < count; i++) unused -= (int)p[i].count;
-    for (int i = 0; unused > 0 && i < count; i++) {
-        ds4_session *s = items[i].session;
-        const int share = 1 + spare / count + (i < spare % count ? 1 : 0);
-        if (!p[i].lookup_only || (int)p[i].count != share) continue;
-        int cap = (int)p[i].count + unused;
-        if (cap > limits[i]) cap = limits[i];
-        if (cap > (int)(s->ds41_graph.ctx - s->ds41_graph.pos))
-            cap = (int)(s->ds41_graph.ctx - s->ds41_graph.pos);
-        if (cap <= (int)p[i].count) continue;
-        int look[DS41_VERIFY_ROWS - 1u];
-        const ds4_lookup_result lk = ds4_lookup_propose(s->checkpoint.v,
-            s->checkpoint.len, items[i].token, look, cap - 1);
-        if (lk.match < DS4_LOOKUP_STRONG_MATCH) continue;
-        int n = (int)p[i].count;
-        for (; n < cap; n++) {
-            p[i].tokens[n] = look[n - 1];
-            if (p[i].tokens[n] == eos) { n++; break; }
-        }
-        unused -= n - (int)p[i].count;
-        p[i].count = (uint32_t)n;
-    }
     if (count == 1 && p[0].count == 1) {
         if (ds4_session_eval(items[0].session, items[0].token, err, errlen)) goto fail;
         accepted[0][0] = items[0].token;
