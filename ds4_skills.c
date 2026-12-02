@@ -16,9 +16,12 @@
 #define SKILL_TERM_MIN 3
 /* Words sharing a prefix this long match ("tests" and "testing"). */
 #define SKILL_STEM_MIN 5
-/* A skill is relevant from one name word or two description words. */
+/* Name words rank a skill above description words. */
 #define SKILL_NAME_WEIGHT 3
-#define SKILL_SCORE_MIN 2
+/* A skill is relevant when the request names it in full, or matches this many
+ * of its distinct index words: one word of a longer name ("message" in
+ * commit-message) is too common to select it alone. */
+#define SKILL_TERMS_MIN 2
 
 static void skill_err(char *err, size_t errlen, const char *fmt, ...) {
     if (!err || errlen == 0) return;
@@ -314,6 +317,7 @@ int ds4_skills_find(const ds4_skill_index *idx, const char *name) {
     return -1;
 }
 
+/* Ranking score of s for query, or 0 when s is not relevant. */
 static int skill_score(const ds4_skill *s, const skill_words *query) {
     int score = 0;
     for (int q = 0; q < query->n; q++) {
@@ -325,7 +329,18 @@ static int skill_score(const ds4_skill *s, const skill_words *query) {
         }
         score += best;
     }
-    return score;
+    if (score == 0) return 0;
+    int matched = 0, matched_name = 0;
+    for (int t = 0; t < s->n_terms; t++) {
+        bool hit = false;
+        for (int q = 0; q < query->n && !hit; q++)
+            hit = skill_terms_match(query->v[q], s->terms[t]);
+        if (!hit) continue;
+        matched++;
+        if (t < s->n_name_terms) matched_name++;
+    }
+    const bool full_name = s->n_name_terms > 0 && matched_name == s->n_name_terms;
+    return full_name || matched >= SKILL_TERMS_MIN ? score : 0;
 }
 
 int ds4_skills_select(const ds4_skill_index *idx, const char *query, int *out, int cap) {
@@ -340,7 +355,7 @@ int ds4_skills_select(const ds4_skill_index *idx, const char *query, int *out, i
     if (cap > 64) cap = 64;
     for (int i = 0; i < idx->n; i++) {
         const int score = skill_score(&idx->v[i], &words);
-        if (score < SKILL_SCORE_MIN || (n == cap && score <= scores[cap - 1])) continue;
+        if (score == 0 || (n == cap && score <= scores[cap - 1])) continue;
         /* Insertion by descending score; ties keep name order. */
         int at = n < cap ? n++ : cap - 1;
         while (at > 0 && scores[at - 1] < score) {

@@ -16,9 +16,10 @@
  * memory nor context until a skill is used.
  *
  * Selection is lexical and deterministic: the request's words are matched
- * against each skill's name, description and keywords.  A name word weighs
- * more than a description word; common words are ignored.  This keeps the
- * catalog itself out of the model's context. */
+ * against each skill's name, description and keywords.  A skill is selected
+ * when the request contains its whole name or two of its words; name words
+ * then rank above description words, and common words are ignored.  This
+ * keeps the catalog itself out of the model's context. */
 #ifndef DS4_SKILLS_H
 #define DS4_SKILLS_H
 

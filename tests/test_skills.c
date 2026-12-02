@@ -96,8 +96,9 @@ static void test_select(const ds4_skill_index *idx) {
     const int release = ds4_skills_find(idx, "release-notes");
     const int pdf = ds4_skills_find(idx, "pdf-forms");
     const int nested = ds4_skills_find(idx, "nested");
-    /* A name word alone is enough. */
-    CHECK(select_one(idx, "prepare the release for tomorrow") == release);
+    /* The full name is enough; one word of a longer name is not. */
+    CHECK(select_one(idx, "prepare the release notes for tomorrow") == release);
+    CHECK(select_one(idx, "prepare the release for tomorrow") == -1);
     /* Keywords and description words count once each. */
     CHECK(select_one(idx, "update the changelog since the last tag") == release);
     /* One description word alone is not. */
@@ -115,7 +116,7 @@ static void test_select(const ds4_skill_index *idx) {
     CHECK(n == 2);
     n = ds4_skills_select(idx, "release notes as pdf forms", out, 1);
     CHECK(n == 1);
-    n = ds4_skills_select(idx, "pdf forms fields and the release", out, 4);
+    n = ds4_skills_select(idx, "pdf forms fields and the release notes", out, 4);
     CHECK(n == 2 && out[0] == pdf && out[1] == release);
 }
 
