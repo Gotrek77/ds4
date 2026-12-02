@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 /* Front matter larger than this is not a skill header. */
@@ -178,6 +179,28 @@ static void skill_free(ds4_skill *s) {
     memset(s, 0, sizeof(*s));
 }
 
+/* Whether the skill's file is named after it: DIR/<name>/SKILL.md or
+ * DIR/<name>.md, case-insensitively. */
+static bool skill_named_after_file(const ds4_skill *s) {
+    const size_t lp = strlen(s->path), ln = strlen(s->name);
+    static const char *const tails[] = {"/SKILL.md", ".md"};
+    for (size_t t = 0; t < 2; t++) {
+        const size_t lt = strlen(tails[t]);
+        if (lp < ln + lt + 1 || strcmp(s->path + lp - lt, tails[t])) continue;
+        const char *start = s->path + lp - lt - ln;
+        if (start[-1] == '/' && !strncasecmp(start, s->name, ln)) return true;
+    }
+    return false;
+}
+
+/* Of two skills with one name, keep the one stored under that name, then
+ * the one with the smaller path. */
+static bool skill_preferred(const ds4_skill *a, const ds4_skill *b) {
+    const bool na = skill_named_after_file(a), nb = skill_named_after_file(b);
+    if (na != nb) return na;
+    return strcmp(a->path, b->path) < 0;
+}
+
 static int skill_load_file(ds4_skill_index *idx, const char *path, const char *fallback,
                            size_t fallback_len) {
     char *head = skill_read_file(path, SKILL_HEADER_MAX, NULL);
@@ -208,9 +231,20 @@ static int skill_load_file(ds4_skill_index *idx, const char *path, const char *f
     s.terms = w.v;
     s.n_terms = w.n;
     free(keywords);
-    if (!ok || !s.description || !s.path || ds4_skills_find(idx, s.name) >= 0) {
+    if (!ok || !s.description || !s.path) {
         skill_free(&s);
         return ok ? 0 : -1;
+    }
+    const int dup = ds4_skills_find(idx, s.name);
+    if (dup >= 0) {
+        /* readdir order is arbitrary: decide which copy wins by content. */
+        if (skill_preferred(&s, &idx->v[dup])) {
+            skill_free(&idx->v[dup]);
+            idx->v[dup] = s;
+        } else {
+            skill_free(&s);
+        }
+        return 0;
     }
     idx->v[idx->n++] = s;
     return 1;
