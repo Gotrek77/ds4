@@ -139,6 +139,20 @@ behind the work, and `/hints off` to stop them. Changes take effect at the next
 conversation boundary without rebuilding the cached context. New and resumed
 sessions start with hints off.
 
+Skills are reusable instructions kept on disk, one per file:
+`~/.ds4/skills/NAME/SKILL.md` or `~/.ds4/skills/NAME.md` (`--skills DIR`
+chooses another catalog). Each file starts with a front matter block holding
+`name:`, `description:` and optional `keywords:`. Only that index stays in
+memory, and the catalog never enters the context. Up to two skills are chosen
+for each message by matching its words against the index. `/skill NAME`
+forces one for the next message, and `/skills` lists the catalog. The chosen
+instructions are placed in front of the message for that turn only. Afterwards
+the session is restored to a snapshot taken before the message and the turn is
+replayed without them, so later turns do not carry them. A turn longer than
+4096 tokens, usually because of long tool output, keeps its skills until the
+next compaction instead, because replaying it would cost more than the skill
+occupies.
+
 Sessions are stored in `~/.ds4/kvcache`:
 
 | Command | Action |
