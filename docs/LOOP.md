@@ -93,3 +93,36 @@ The same options work with `ds4-server`, `ds4-agent`, `ds4-bench` and `ds4-eval`
 The adapter was trained against the full-precision model. Whether it helps
 ds4's Q2 quantization as it helped the 1.75-bit sushi pack has to be
 measured.
+
+## Measured on DGX Spark
+
+V4.1 Flash IQ2_XXS, CUDA, `--ssd-streaming`, greedy, R5-A step 300, two
+passes.
+
+- **Same output on every path.** Eight-row prefill and one token per step
+  give the same text. So do DSpark on and off. `--decode-consistency`
+  reports `max_abs=0`. In `ds4-server` with two batched sessions,
+  concurrent answers equal the sequential ones.
+- **Speed** (`ds4-bench`, context 2k to 8k, 128 generated tokens):
+
+  | | prefill t/s | generation t/s |
+  |---|---|---|
+  | stock | 62–75 | 8.96–9.72 |
+  | loop | 12.8–14.2 | 8.12–8.63 |
+  | stock + DSpark | | 8.17–8.57 |
+  | loop + DSpark | | 7.67–8.08 |
+
+  Prefill is about five times slower, because it runs eight rows per step
+  instead of layer-major. Generation is 7–11% slower.
+- **Quality** (`ds4-eval --suite hard-smoke`, 12 cases):
+
+  | | passed | tokens generated | time |
+  |---|---|---|---|
+  | stock | 9 | 59.4k | 5231 s |
+  | loop | 10 | 46.4k | 5660 s |
+  | loop, `--loop-cd 0.3` | 10 | 47.6k | 5818 s |
+
+  No answer was wrong. Every miss ran out of its token budget while still
+  thinking. With the loop the model often concluded sooner, and in total it
+  generated 22% fewer tokens. A one-case difference on 12 cases is within
+  noise.
