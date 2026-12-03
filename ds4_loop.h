@@ -57,6 +57,10 @@ typedef enum {
 typedef struct {
     uint32_t groups, in, rank, out;
     float *a, *b;
+    /* In the device pack: group g's A^T [rank][in] at a_off + g * in * rank
+     * floats and its B^T [out][rank] at b_off + g * rank * out floats, the
+     * row-major [out][in] layout of model weights for matrix-vector kernels. */
+    uint64_t a_off, b_off;
 } ds4_loop_lora;
 
 typedef struct {
@@ -78,12 +82,20 @@ typedef struct {
     uint32_t hc, hidden, entry_rank;
     ds4_loop_entry entry[DS4_LOOP_MAX_PASSES];
     ds4_loop_layer layer[DS4_LOOP_MAX_LAYERS];
-    float *scratch;                  /* host work space, see ds4_loop_scratch_floats */
+    float *scratch;                  /* host work space */
     size_t scratch_floats;
+    void *pack;                      /* page-aligned device pack, see ds4_loop_pack */
+    uint64_t pack_bytes;
+    uint32_t max_rank;
 } ds4_loop;
 
 int ds4_loop_load(ds4_loop **out, const char *path, char *err, size_t errlen);
 void ds4_loop_free(ds4_loop *loop);
+
+/* Build the device pack: every LoRA matrix transposed to the [out][in] F32
+ * layout of model weights, in one page-aligned mapping a backend can wrap
+ * without copying.  Returns 0 on success. */
+int ds4_loop_pack(ds4_loop *loop);
 
 /* The entry used by pass p >= 1; deeper passes reuse the last trained one. */
 const ds4_loop_entry *ds4_loop_entry_for_pass(const ds4_loop *loop, uint32_t pass);
