@@ -39,6 +39,7 @@
 /tests/test_mxfp4_metal
 /tests/test_q4k_dot
 /tests/test_lookup
+/tests/test_loop
 /tests/test_sampling
 /tests/test_web_recovery
 /tests/test_quality_api
