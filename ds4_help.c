@@ -192,6 +192,9 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
             opt(fp, c, "--dspark-confidence F", "Enable DSpark with confidence pruning threshold 0..1. Greedy/opportunistic default: resident Spark Q2 0.4, two-Spark Flash Q2/MXFP4 0, Metal 0.6, other CUDA/ROCm 0.7; exact sampling: 0.8");
             opt(fp, c, "--mtp-exact-sampling", "Preserve the ordinary temperature distribution instead of accepting target-matching greedy drafts directly.");
             opt(fp, c, "--dspark-strict", "Load DSpark support but keep target-only decode.");
+            opt(fp, c, "--loop FILE", "V4.1: recurrent-depth loop adapter converted by gguf-tools/loop_adapter.py. Prefill becomes token-major.");
+            opt(fp, c, "--loop-passes N", "Passes of the adapter's layer block, 2..8. Default: 2");
+            opt(fp, c, "--loop-cd F", "LoopCD strength before the final layers; 0 disables. Default: 0");
         } else if (tool == DS4_HELP_BENCH) {
             opt(fp, c, "--dspark", "Benchmark greedy DSpark using the support GGUF passed with --mtp-model.");
             opt(fp, c, "--dspark-confidence F", "DSpark confidence pruning threshold 0..1.");
