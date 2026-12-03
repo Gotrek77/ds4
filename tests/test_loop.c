@@ -202,6 +202,25 @@ static void test_sites(const ds4_loop *loop) {
     if (coda) check_lora(loop, coda, &w2);
 }
 
+/* The device pack holds A^T [rank][in] and B^T [out][rank] per group. */
+static void test_pack(ds4_loop *loop) {
+    CHECK(ds4_loop_pack(loop) == 0);
+    CHECK(loop->pack != NULL && loop->pack_bytes > 0 && loop->max_rank == 2);
+    const ds4_loop_lora *l = ds4_loop_lora_for(loop, CORE0, 1, 2, DS4_LOOP_WO_A);
+    if (!loop->pack || !l) return;
+    CHECK(l->a_off % 256 == 0 && l->b_off % 256 == 0);
+    for (uint32_t g = 0; g < l->groups; g++) {
+        const float *at = (const float *)((const char *)loop->pack + l->a_off) + g * l->in * l->rank;
+        const float *bt = (const float *)((const char *)loop->pack + l->b_off) + g * l->rank * l->out;
+        for (uint32_t i = 0; i < l->in; i++)
+            for (uint32_t k = 0; k < l->rank; k++)
+                CHECK(at[k * l->in + i] == wo_a.a[(g * l->in + i) * l->rank + k]);
+        for (uint32_t k = 0; k < l->rank; k++)
+            for (uint32_t o = 0; o < l->out; o++)
+                CHECK(bt[o * l->rank + k] == wo_a.b[(g * l->rank + k) * l->out + o]);
+    }
+}
+
 static void test_bad_files(const char *dir) {
     char path[512];
     snprintf(path, sizeof(path), "%s/bad.loop", dir);
@@ -237,6 +256,7 @@ int main(void) {
         else test_entry(loop);
         test_cd();
         test_sites(loop);
+        test_pack(loop);
         ds4_loop_free(loop);
     }
     /* A trailing byte is refused. */
