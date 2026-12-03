@@ -310,6 +310,10 @@ bool ds4_engine_glm_layer_payload_bytes(ds4_engine *e,
  * KV files with the previously-zero reserved byte remain Flash-compatible;
  * Pro and later shapes must use nonzero ids. */
 int ds4_engine_model_id(ds4_engine *e);
+/* Identity of state the weights alone do not determine: 0 for the stock
+ * model, nonzero (top bit set) for a loop adapter, its passes and LoopCD.
+ * Saved sessions are restored only under the same tag. */
+uint32_t ds4_engine_state_tag(const ds4_engine *e);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
 /* Copy the DSpark drafter to the accelerator now instead of at the first draft. */

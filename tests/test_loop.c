@@ -235,6 +235,17 @@ static void test_pack(ds4_loop *loop) {
     for (uint32_t r = 0; r < 10; r++) CHECK(close_bf16(ref[r], y[r]));
 }
 
+/* Independent FNV-1a of a whole file, the identity saved loop state carries. */
+static uint32_t fnv1a_file(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    uint32_t h = 2166136261u;
+    int c;
+    if (!fp) return 0;
+    while ((c = fgetc(fp)) != EOF) h = (h ^ (uint32_t)c) * 16777619u;
+    fclose(fp);
+    return h;
+}
+
 static void test_bad_files(const char *dir) {
     char path[512];
     snprintf(path, sizeof(path), "%s/bad.loop", dir);
@@ -259,6 +270,7 @@ int main(void) {
     char path[512];
     snprintf(path, sizeof(path), "%s/a.loop", dir);
     test_bf16();
+    uint32_t hashes[2] = {0, 0};
     for (int zero = 0; zero < 2; zero++) {
         write_adapter(path, zero != 0);
         ds4_loop *loop = NULL;
@@ -266,6 +278,8 @@ int main(void) {
         CHECK(ds4_loop_load(&loop, path, err, sizeof(err)) == 0);
         if (!loop) { fprintf(stderr, "%s\n", err); break; }
         CHECK(loop->core_start == CORE0 && loop->core_end == CORE1 && loop->passes == PASSES);
+        hashes[zero] = loop->file_hash;
+        CHECK(loop->file_hash == fnv1a_file(path));
         if (zero) test_zero_entry(loop);
         else test_entry(loop);
         test_cd();
@@ -273,6 +287,8 @@ int main(void) {
         test_pack(loop);
         ds4_loop_free(loop);
     }
+    /* Saved loop state is keyed on the file hash: different adapters differ. */
+    CHECK(hashes[0] != hashes[1]);
     /* A trailing byte is refused. */
     FILE *fp = fopen(path, "ab");
     fputc(0, fp);
