@@ -65918,10 +65918,24 @@ typedef struct {
     uint64_t bytes;
 } ds41_state_span;
 
+/* Header word 12 of a V4.1 payload: this marker for stock state, the engine's
+ * state tag (top bit set) for looped state. */
+#define DS41_PAYLOAD_STOCK_TAG 0x413431u
+/* 54 stock spans plus one raw window per repeated pass and looped layer. */
+#define DS41_STATE_SPANS_MAX (54u + (DS4_LOOP_MAX_PASSES - 1u) * 40u)
+
+static uint32_t ds41_payload_tag(const ds4_session *s) {
+    const uint32_t tag = ds4_engine_state_tag(s->engine);
+    return tag ? tag : DS41_PAYLOAD_STOCK_TAG;
+}
+
 /* The selection masks are rebuilt by each index-source layer on the next
- * token. Only owner caches, windows and unfinished compression pairs persist. */
+ * token. Only owner caches, windows and unfinished compression pairs persist.
+ * A loop adds the raw windows of its repeated passes; between tokens they sit
+ * in loop_window (ds41_loop_layer undoes each pass's swap). The compressed
+ * caches belong to layers before the block, so the loop does not change them. */
 static uint32_t ds41_state_spans(ds41_gpu_graph *g, uint32_t pos,
-                                 ds41_state_span spans[54]) {
+                                 ds41_state_span spans[DS41_STATE_SPANS_MAX]) {
     uint32_t n = 0;
     const uint32_t raw = pos < 128u ? pos : 128u;
     for (uint32_t il = 0; il < 40; il++)
@@ -65935,11 +65949,16 @@ static uint32_t ds41_state_spans(ds41_gpu_graph *g, uint32_t pos,
             spans[n++] = (ds41_state_span){g->previous_score[i], 512u * 4u};
         }
     }
+    if (g->loop)
+        for (uint32_t p = 1; p < g->loop_passes; p++)
+            for (uint32_t il = g->loop->core_start; il < g->loop->core_end; il++)
+                spans[n++] = (ds41_state_span){g->loop_window[p - 1u][il],
+                                               (uint64_t)raw * 512u * 4u};
     return n;
 }
 
 static uint64_t ds41_payload_body_bytes(ds41_gpu_graph *g, uint32_t pos) {
-    ds41_state_span spans[54];
+    ds41_state_span spans[DS41_STATE_SPANS_MAX];
     const uint32_t n = ds41_state_spans(g, pos, spans);
     uint64_t bytes = ((uint64_t)pos + DS4_N_VOCAB) * sizeof(float);
     for (uint32_t i = 0; i < n; i++) bytes += spans[i].bytes;
@@ -65948,10 +65967,6 @@ static uint64_t ds41_payload_body_bytes(ds41_gpu_graph *g, uint32_t pos) {
 
 static int ds41_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     ds41_gpu_graph *g = &s->ds41_graph;
-    if (g->loop) {
-        payload_set_err(err, errlen, "sessions with a loop adapter are not saved");
-        return 1;
-    }
     if (!s->ds41_graph_ready || !g->valid || g->pos != (uint32_t)s->checkpoint.len ||
         !ds4_gpu_synchronize()) {
         payload_set_err(err, errlen, "V4.1 graph has no complete frontier to save");
@@ -65959,14 +65974,14 @@ static int ds41_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
     }
     const uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS] = {
         DS4_SESSION_PAYLOAD_MAGIC, DS4_SESSION_PAYLOAD_VERSION,
-        g->ctx, 1, 128, 128, g->ctx + 1u, g->pos, 40, 512, 128, DS4_N_VOCAB, 0x413431u
+        g->ctx, 1, 128, 128, g->ctx + 1u, g->pos, 40, 512, 128, DS4_N_VOCAB, ds41_payload_tag(s)
     };
     for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++)
         if (payload_write_u32(fp, h[i], err, errlen)) return 1;
     for (int i = 0; i < s->checkpoint.len; i++)
         if (payload_write_u32(fp, (uint32_t)s->checkpoint.v[i], err, errlen)) return 1;
     if (payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * 4u, err, errlen)) return 1;
-    ds41_state_span spans[54];
+    ds41_state_span spans[DS41_STATE_SPANS_MAX];
     const uint32_t n = ds41_state_spans(g, g->pos, spans);
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
     int rc = 0;
@@ -65984,7 +65999,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
     if (!s->ds41_graph_ready || !pos || pos >= g->ctx || pos >= h[2] || h[2] > 1048576u ||
         h[3] != 1 || h[4] != 128 || h[5] != 128 || h[6] != h[2] + 1u ||
         h[8] != 40 || h[9] != 512 || h[10] != 128 || h[11] != DS4_N_VOCAB ||
-        h[12] != 0x413431u || remaining != ds41_payload_body_bytes(g, pos)) {
+        h[12] != ds41_payload_tag(s) || remaining != ds41_payload_body_bytes(g, pos)) {
         payload_set_err(err, errlen, "invalid V4.1 snapshot dimensions or size");
         return 1;
     }
@@ -66009,7 +66024,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
             payload_set_err(err, errlen, "failed to restore V4.1 device logits");
             rc = 1;
         }
-        ds41_state_span spans[54];
+        ds41_state_span spans[DS41_STATE_SPANS_MAX];
         const uint32_t n = ds41_state_spans(g, pos, spans);
         uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
         for (uint32_t i = 0; i < n && !rc; i++)
@@ -66035,9 +66050,6 @@ static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, boo
 #endif
 
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
-    /* A payload has no room for a looped block's per-pass windows, and its
-     * looped coda rows would load as stock state: such sessions are not saved. */
-    if (s && s->engine && s->engine->loop) return 0;
     if (s && !s->distributed && ds4_session_is_qwen4(s)) {
 #ifndef DS4_HAS_QWEN4_GPU
         return 0;
@@ -66824,9 +66836,15 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
         payload_set_err(err, errlen, "unsupported session payload version");
         return 1;
     }
-    if (s->engine && (s->engine->tp.active || s->engine->loop)) {
-        /* A local payload cannot restore another rank's caches, nor the raw
-         * windows of a looped block's repeated passes. Keep the exact saved
+    bool rebuild = s->engine && s->engine->tp.active;
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    /* V4.1 state saved with another loop configuration (or none) is not this
+     * engine's state, though its tokens still are. */
+    if (ds4_session_is_ds41(s) && h[12] != ds41_payload_tag(s)) rebuild = true;
+#endif
+    if (rebuild) {
+        /* A local payload cannot restore another rank's caches, nor state
+         * computed with another loop configuration. Keep the exact saved
          * tokens, consume the payload (leaving trailers readable), and
          * rebuild through the ordinary (mirrored) sync. */
         if ((s->engine->tp.active && !ds4_session_tp_leader(s)) ||
@@ -76116,6 +76134,17 @@ bool ds4_engine_glm_layer_payload_bytes(ds4_engine *e,
 int ds4_engine_model_id(ds4_engine *e) {
     (void)e;
     return (int)DS4_MODEL_VARIANT;
+}
+
+uint32_t ds4_engine_state_tag(const ds4_engine *e) {
+    if (!e || !e->loop) return 0;
+    uint32_t omega_bits;
+    memcpy(&omega_bits, &e->loop_cd_omega, sizeof(omega_bits));
+    const uint32_t mix[3] = {e->loop->file_hash, e->loop_passes, omega_bits};
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < 3; i++)
+        for (uint32_t b = 0; b < 4; b++) h = (h ^ ((mix[i] >> (8u * b)) & 0xffu)) * 16777619u;
+    return h | 0x80000000u;
 }
 
 bool ds4_engine_is_glm53(ds4_engine *e) {

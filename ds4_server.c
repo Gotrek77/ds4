@@ -16121,8 +16121,19 @@ int main(int argc, char **argv) {
         }
     }
     if (cfg.kv_disk_dir) {
-        kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
+        /* Looped state lives in its own subdirectory per adapter, passes and
+         * LoopCD, so stock and looped entries for the same text never replace
+         * each other. Payloads carry the same tag, which the load checks. */
+        char *kv_dir = NULL;
+        const uint32_t state_tag = ds4_engine_state_tag(engine);
+        if (state_tag) {
+            const size_t n = strlen(cfg.kv_disk_dir) + sizeof("/loop-00000000");
+            kv_dir = xmalloc(n);
+            snprintf(kv_dir, n, "%s/loop-%08x", cfg.kv_disk_dir, state_tag);
+        }
+        kv_cache_open(&s.kv, kv_dir ? kv_dir : cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
+        free(kv_dir);
     }
     if (s.disable_exact_dsml_tool_replay) {
         server_log(DS4_LOG_DEFAULT,

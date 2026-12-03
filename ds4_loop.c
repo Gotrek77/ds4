@@ -114,6 +114,20 @@ int ds4_loop_pack(ds4_loop *loop) {
     return 0;
 }
 
+/* FNV-1a over the whole file. Saved sessions carry it, so state computed
+ * with one adapter is never restored under another. */
+static bool loop_hash_file(FILE *fp, uint32_t *out) {
+    uint32_t h = 2166136261u;
+    unsigned char buf[1 << 16];
+    size_t n;
+    if (fseek(fp, 0, SEEK_SET) != 0) return false;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0)
+        for (size_t i = 0; i < n; i++) h = (h ^ buf[i]) * 16777619u;
+    if (ferror(fp)) return false;
+    *out = h;
+    return true;
+}
+
 int ds4_loop_load(ds4_loop **out, const char *path, char *err, size_t errlen) {
     *out = NULL;
     FILE *fp = fopen(path, "rb");
@@ -189,6 +203,10 @@ int ds4_loop_load(ds4_loop **out, const char *path, char *err, size_t errlen) {
         goto fail;
     }
     loop->scratch_floats = scratch;
+    if (!loop_hash_file(fp, &loop->file_hash)) {
+        why = "read error";
+        goto fail;
+    }
     fclose(fp);
     *out = loop;
     return 0;
