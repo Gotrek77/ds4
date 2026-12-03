@@ -41709,6 +41709,9 @@ static bool ds41_loop_lora(ds41_gpu_graph *g, ds4_loop_site site,
     float *x = g->loop_host + 3u * DS41_LOOP_STREAMS, *y = x + DS41_LOOP_WIDE;
     const size_t n_in = (size_t)l->groups * l->in, n_out = (size_t)l->groups * l->out;
     if (!ds41_loop_read(in, x, n_in) || !ds41_loop_read(out, y, n_out)) return false;
+    /* Projection inputs are BF16 in the reference; some of ds4's are rounded
+     * only inside the consuming kernel. */
+    for (size_t i = 0; i < n_in; i++) x[i] = ds4_loop_bf16(x[i]);
     ds4_loop_lora_add(g->loop, l, x, y);
     return ds41_loop_write(out, y, n_out);
 }
@@ -41732,10 +41735,20 @@ static void ds41_loop_layer(ds41_gpu_graph *g, uint32_t il, uint32_t pass, bool 
             g->loop_adapting = true;
 }
 
+/* A device copy needs an open command batch, which streaming layer-resident
+ * decode closes after every layer. */
+static bool ds41_loop_copy(ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint64_t bytes) {
+    const bool open = !ds4_gpu_commands_active();
+    if (open && !ds4_gpu_begin_commands()) return false;
+    bool ok = ds4_gpu_tensor_copy(dst, 0, src, 0, bytes) != 0;
+    if (open && !ds4_gpu_end_commands()) ok = false;
+    return ok;
+}
+
 /* After the layer before the block: the anchor streams every repeated pass
  * mixes with, and the HC weights the block's first layer reads. */
 static bool ds41_loop_anchor(ds41_gpu_graph *g) {
-    return ds4_gpu_tensor_copy(g->loop_pre, 0, g->ffn_split, 0, DS4_N_HC * 6u * sizeof(float)) &&
+    return ds41_loop_copy(g->loop_pre, g->ffn_split, DS4_N_HC * 6u * sizeof(float)) &&
         ds41_loop_read(g->residual, g->loop_host, DS41_LOOP_STREAMS);
 }
 
@@ -41746,7 +41759,7 @@ static bool ds41_loop_entry(ds41_gpu_graph *g, uint32_t pass) {
     if (!ds41_loop_read(g->residual, prev, DS41_LOOP_STREAMS)) return false;
     ds4_loop_entry_apply(g->loop, ds4_loop_entry_for_pass(g->loop, pass), anchor, prev, cur);
     return ds41_loop_write(g->residual, cur, DS41_LOOP_STREAMS) &&
-        ds4_gpu_tensor_copy(g->ffn_split, 0, g->loop_pre, 0, DS4_N_HC * 6u * sizeof(float));
+        ds41_loop_copy(g->ffn_split, g->loop_pre, DS4_N_HC * 6u * sizeof(float));
 }
 
 /* After the last pass: LoopCD pushes the block output away from the
@@ -65843,6 +65856,10 @@ static uint64_t ds41_payload_body_bytes(ds41_gpu_graph *g, uint32_t pos) {
 
 static int ds41_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     ds41_gpu_graph *g = &s->ds41_graph;
+    if (g->loop) {
+        payload_set_err(err, errlen, "sessions with a loop adapter are not saved");
+        return 1;
+    }
     if (!s->ds41_graph_ready || !g->valid || g->pos != (uint32_t)s->checkpoint.len ||
         !ds4_gpu_synchronize()) {
         payload_set_err(err, errlen, "V4.1 graph has no complete frontier to save");
@@ -65926,6 +65943,9 @@ static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, boo
 #endif
 
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
+    /* A payload has no room for a looped block's per-pass windows, and its
+     * looped coda rows would load as stock state: such sessions are not saved. */
+    if (s && s->engine && s->engine->loop) return 0;
     if (s && !s->distributed && ds4_session_is_qwen4(s)) {
 #ifndef DS4_HAS_QWEN4_GPU
         return 0;
@@ -74139,7 +74159,11 @@ static bool ds41_graph_attach_loop(ds41_gpu_graph *g, const ds4_engine *e) {
  * on a consumer of earlier caches (only the raw windows then depend on the
  * schedule), and LoRA shapes matching the projections they modify. */
 static bool ds41_loop_compatible(const ds4_loop *loop, char *err, size_t errlen) {
-    if (loop->hc != DS4_N_HC || loop->hidden != DS4_N_EMBD || loop->core_end > DS4_N_LAYER) {
+    /* The step drains before its last layer's output head, so a coda follows
+     * the block; and the block's first layer selects its own compressed rows,
+     * so a repeated pass never reads the previous pass's selection. */
+    if (loop->hc != DS4_N_HC || loop->hidden != DS4_N_EMBD || loop->core_end >= DS4_N_LAYER ||
+        !ds41_index_source(loop->core_start)) {
         snprintf(err, errlen, "adapter shape hc=%u hidden=%u block %u..%u does not fit this model",
                  loop->hc, loop->hidden, loop->core_start, loop->core_end);
         return false;
@@ -74190,7 +74214,7 @@ static int engine_load_loop(ds4_engine *e, const ds4_engine_options *opt) {
         fprintf(stderr, "ds4: --loop needs DeepSeek V4.1 Flash on a GPU backend\n");
         return 1;
     }
-    if (e->tp.active || e->cuda_tensor_parallel || e->multi_tier ||
+    if (e->tp.active || opt->tp.role != DS4_TP_NONE || e->cuda_tensor_parallel || e->multi_tier ||
         e->distributed.role != DS4_DISTRIBUTED_NONE || e->support_kind != DS4_SUPPORT_NONE) {
         fprintf(stderr, "ds4: --loop runs on one GPU, without tensor or pipeline parallelism, "
                         "MTP or DSpark\n");
@@ -76683,6 +76707,10 @@ static int ds4_engine_tp_big_exchange(void *ud, uint32_t layer, uint64_t seq,
 #endif
 
 int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errlen) {
+    if (e && e->loop) {
+        snprintf(err, errlen, "a loop adapter runs on one GPU; tensor parallelism is not supported");
+        return 0;
+    }
 #if !defined(DS4_HAS_DEEPSEEK41_GPU) || defined(DS4_ROCM_BUILD)
     (void)e; (void)tp;
     snprintf(err, errlen, "tensor parallelism requires Metal or CUDA");
@@ -79935,8 +79963,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         }
         bool pending_logits = false, interrupted = false, decoder_pending = false;
         ds41_encoder_residency encoder = {0};
-        ds41_encoder_acquire(g, &e->model, &e->weights,
-            (uint32_t)(prompt->len - s->checkpoint.len), &encoder, s->cancel, s->cancel_ud);
+        if (!g->loop)
+            ds41_encoder_acquire(g, &e->model, &e->weights,
+                (uint32_t)(prompt->len - s->checkpoint.len), &encoder, s->cancel, s->cancel_ud);
         for (int i = s->checkpoint.len; i < prompt->len;) {
             if (ds4_session_cancelled(s)) {
                 interrupted = true;

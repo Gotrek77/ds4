@@ -162,6 +162,8 @@ def load_sushi_layers(adapter_dir):
 
 def load_sushi(export_dir):
     meta = json.load(open(os.path.join(export_dir, "loop.json")))
+    if meta.get("control"):
+        raise ValueError("control adapters (LoRA also on the first pass) are not supported")
     entries = read_safetensors(os.path.join(export_dir, "entry.safetensors"))
     passes = int(meta["passes"])
     spec = {
@@ -186,6 +188,8 @@ def load_trainer(loop_dir):
     tensors = read_safetensors(os.path.join(loop_dir, "loop.safetensors"))
     passes = int(s["passes"])
     tcfg = (cfg.get("training") or {}).get("cfg") or {}
+    if tcfg.get("control"):
+        raise ValueError("control adapters (LoRA also on the first pass) are not supported")
     spec = {
         "core_start": int(s["core_start"]), "core_end": int(s["core_end"]),
         "passes": passes, "scale": float(tcfg.get("scale", 2.0)),
@@ -402,6 +406,17 @@ def self_test():
         out = os.path.join(tmp, "trainer.ds4loop")
         write_ds4loop(load_adapter(os.path.dirname(ck)), out)
         expect(*parse_ds4loop(out), [30, 37], 1.5)
+
+        # Control adapters run different math and are refused.
+        meta = json.load(open(os.path.join(exp, "loop.json")))
+        json.dump(dict(meta, control=True), open(os.path.join(exp, "loop.json"), "w"))
+        try:
+            load_adapter(exp)
+        except ValueError as e:
+            assert "control" in str(e)
+        else:
+            raise AssertionError("control adapter accepted")
+        json.dump(meta, open(os.path.join(exp, "loop.json"), "w"))
 
         # A missing expected target is an error, as in the plugin.
         json.dump({"adapter_layers": [24], "targets": ["wq_a", "wo_b"], "wo_a_groups": groups},
