@@ -41488,35 +41488,42 @@ static bool ds41_loop_write(ds4_gpu_tensor *t, const float *src, size_t n) {
     return ok;
 }
 
-/* out += the site's LoRA delta of in, when the current layer and pass adapt
- * it: bf16(bf16(out) + bf16((bf16(in) A) B)) per group. */
-static bool ds41_loop_lora(ds41_gpu_graph *g, ds4_loop_site site,
-                           ds4_gpu_tensor *out, const ds4_gpu_tensor *in) {
+/* out += the site's LoRA delta of in for `rows` consecutive rows, when the
+ * current layer and pass adapt it: bf16(bf16(out) + bf16((bf16(in) A) B)).
+ * A grouped site (wo_a) takes one row at a time. */
+static bool ds41_loop_lora_rows(ds41_gpu_graph *g, ds4_loop_site site,
+                                ds4_gpu_tensor *out, const ds4_gpu_tensor *in, uint32_t rows) {
     if (!g->loop_adapting) return true;
     const ds4_loop_lora *l = ds4_loop_lora_for(g->loop, g->loop_layer, g->loop_pass,
                                                g->loop_passes, site);
     if (!l) return true;
+    if (rows < 1 || rows > DS4_TP_BATCH_MAX_ROWS || (l->groups > 1 && rows != 1)) return false;
     const ds4_loop *loop = g->loop;
     const uint64_t in_bytes = (uint64_t)l->in * sizeof(float);
     const uint64_t out_bytes = (uint64_t)l->out * sizeof(float);
     bool ok = true;
     for (uint32_t gi = 0; ok && gi < l->groups; gi++) {
         ds4_gpu_tensor *y = l->groups == 1 ? out : ds4_gpu_tensor_view(out, gi * out_bytes, out_bytes);
-        ok = y && ds4_gpu_tensor_copy(g->loop_x, 0, in, gi * in_bytes, in_bytes) &&
-            ds4_gpu_dsv41_quantize(g->loop_x, l->in, 1, DS4_V41_BF16) &&
+        ok = y && ds4_gpu_tensor_copy(g->loop_x, 0, in, gi * in_bytes, rows * in_bytes) &&
+            ds4_gpu_dsv41_quantize(g->loop_x, l->in, rows, DS4_V41_BF16) &&
             ds4_gpu_matmul_f32_tensor(g->loop_t, loop->pack, loop->pack_bytes,
                 l->a_off + (uint64_t)gi * l->in * l->rank * sizeof(float),
-                l->in, l->rank, g->loop_x, 1) &&
+                l->in, l->rank, g->loop_x, rows) &&
             ds4_gpu_matmul_f32_tensor(g->loop_d, loop->pack, loop->pack_bytes,
                 l->b_off + (uint64_t)gi * l->rank * l->out * sizeof(float),
-                l->rank, l->out, g->loop_t, 1) &&
-            ds4_gpu_dsv41_quantize(g->loop_d, l->out, 1, DS4_V41_BF16) &&
-            ds4_gpu_dsv41_quantize(y, l->out, 1, DS4_V41_BF16) &&
-            ds4_gpu_add_tensor(y, y, g->loop_d, l->out) &&
-            ds4_gpu_dsv41_quantize(y, l->out, 1, DS4_V41_BF16);
+                l->rank, l->out, g->loop_t, rows) &&
+            ds4_gpu_dsv41_quantize(g->loop_d, l->out, rows, DS4_V41_BF16) &&
+            ds4_gpu_dsv41_quantize(y, l->out, rows, DS4_V41_BF16) &&
+            ds4_gpu_add_tensor(y, y, g->loop_d, rows * l->out) &&
+            ds4_gpu_dsv41_quantize(y, l->out, rows, DS4_V41_BF16);
         if (y && y != out) ds4_gpu_tensor_free(y);
     }
     return ok;
+}
+
+static bool ds41_loop_lora(ds41_gpu_graph *g, ds4_loop_site site,
+                           ds4_gpu_tensor *out, const ds4_gpu_tensor *in) {
+    return ds41_loop_lora_rows(g, site, out, in, 1);
 }
 
 /* Before layer il of a pass: route its LoRA sites and, on a repeated pass of
@@ -41551,30 +41558,41 @@ static bool ds41_loop_copy(ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint6
 /* After the layer before the block: the anchor streams every repeated pass
  * mixes with, and the HC weights the block's first layer reads.  Both stay
  * on the device until the entry mix needs them. */
-static bool ds41_loop_anchor(ds41_gpu_graph *g) {
-    return ds41_loop_copy(g->loop_pre, g->ffn_split, DS4_N_HC * 6u * sizeof(float)) &&
-        ds41_loop_copy(g->loop_anchor, g->residual, DS41_LOOP_STREAMS * sizeof(float));
+static bool ds41_loop_anchor(ds41_gpu_graph *g, ds4_gpu_tensor *residual,
+                             ds4_gpu_tensor *split, uint32_t rows) {
+    return ds41_loop_copy(g->loop_pre, split, (uint64_t)rows * DS4_N_HC * 6u * sizeof(float)) &&
+        ds41_loop_copy(g->loop_anchor, residual, (uint64_t)rows * DS41_LOOP_STREAMS * sizeof(float));
 }
+
+/* The host rows: anchor, previous pass output and current, rows each. */
+#define DS41_LOOP_HOST(g, which, rows) ((g)->loop_host + (size_t)(which) * (rows) * DS41_LOOP_STREAMS)
 
 /* After pass - 1 of the block: start pass from the entry mix of the anchor
  * and that pass's output, which is kept as LoopCD's reference. */
-static bool ds41_loop_entry(ds41_gpu_graph *g, uint32_t pass) {
-    float *anchor = g->loop_host, *prev = anchor + DS41_LOOP_STREAMS, *cur = prev + DS41_LOOP_STREAMS;
-    if (!ds41_loop_read(g->residual, prev, DS41_LOOP_STREAMS) ||
-        (pass == 1 && !ds41_loop_read(g->loop_anchor, anchor, DS41_LOOP_STREAMS))) return false;
-    ds4_loop_entry_apply(g->loop, ds4_loop_entry_for_pass(g->loop, pass), anchor, prev, cur);
-    return ds41_loop_write(g->residual, cur, DS41_LOOP_STREAMS) &&
-        ds41_loop_copy(g->ffn_split, g->loop_pre, DS4_N_HC * 6u * sizeof(float));
+static bool ds41_loop_entry(ds41_gpu_graph *g, ds4_gpu_tensor *residual, ds4_gpu_tensor *split,
+                            uint32_t rows, uint32_t pass) {
+    float *anchor = DS41_LOOP_HOST(g, 0, rows), *prev = DS41_LOOP_HOST(g, 1, rows);
+    float *cur = DS41_LOOP_HOST(g, 2, rows);
+    const size_t n = (size_t)rows * DS41_LOOP_STREAMS;
+    if (!ds41_loop_read(residual, prev, n) ||
+        (pass == 1 && !ds41_loop_read(g->loop_anchor, anchor, n))) return false;
+    const ds4_loop_entry *e = ds4_loop_entry_for_pass(g->loop, pass);
+    for (uint32_t r = 0; r < rows; r++)
+        ds4_loop_entry_apply(g->loop, e, anchor + r * DS41_LOOP_STREAMS,
+                             prev + r * DS41_LOOP_STREAMS, cur + r * DS41_LOOP_STREAMS);
+    return ds41_loop_write(residual, cur, n) &&
+        ds41_loop_copy(split, g->loop_pre, (uint64_t)rows * DS4_N_HC * 6u * sizeof(float));
 }
 
 /* After the last pass: LoopCD pushes the block output away from the
  * previous pass's before the coda layers read it. */
-static bool ds41_loop_coda(ds41_gpu_graph *g) {
+static bool ds41_loop_coda(ds41_gpu_graph *g, ds4_gpu_tensor *residual, uint32_t rows) {
     if (g->loop_cd_omega == 0.0f) return true;
-    float *prev = g->loop_host + DS41_LOOP_STREAMS, *cur = prev + DS41_LOOP_STREAMS;
-    if (!ds41_loop_read(g->residual, cur, DS41_LOOP_STREAMS)) return false;
-    ds4_loop_cd_apply(cur, prev, g->loop_cd_omega, DS4_N_HC, DS4_N_EMBD, cur);
-    return ds41_loop_write(g->residual, cur, DS41_LOOP_STREAMS);
+    float *prev = DS41_LOOP_HOST(g, 1, rows), *cur = DS41_LOOP_HOST(g, 2, rows);
+    const size_t n = (size_t)rows * DS41_LOOP_STREAMS;
+    if (!ds41_loop_read(residual, cur, n)) return false;
+    ds4_loop_cd_apply(cur, prev, g->loop_cd_omega, rows * DS4_N_HC, DS4_N_EMBD, cur);
+    return ds41_loop_write(residual, cur, n);
 }
 
 static bool ds41_matmul(ds4_gpu_tensor *out, const ds4_model *m,
@@ -42992,7 +43010,9 @@ static bool ds41_attention_project_batch(ds41_gpu_graph *g, const ds4_model *m,
     ds41_prefill_row *b = &g->batch;
     const uint32_t q_dim = DS4_N_HEAD / g->tp_world * DS4_N_HEAD_DIM;
     if (!ds41_matmul_batch(b->qr, m, l->attn_q_a, b->norm, count, true) ||
-        !ds41_matmul_batch(b->kv, m, l->attn_kv, b->norm, count, true)) return false;
+        !ds41_matmul_batch(b->kv, m, l->attn_kv, b->norm, count, true) ||
+        !ds41_loop_lora_rows(g, DS4_LOOP_WQ_A, b->qr, b->norm, count) ||
+        !ds41_loop_lora_rows(g, DS4_LOOP_WKV, b->kv, b->norm, count)) return false;
     /* both norms in one dispatch where the backend has it */
     if (!(count <= DS4_TP_BATCH_MAX_ROWS &&
           ds4_gpu_dsv41_norm_pair_rows(b->qr, b->qr, l->attn_q_a_norm->abs_offset, DS4_N_LORA_Q,
@@ -43003,7 +43023,8 @@ static bool ds41_attention_project_batch(ds41_gpu_graph *g, const ds4_model *m,
           ds4_gpu_rms_norm_weight_rows_tensor(b->kv, b->kv, m->map, m->size,
               l->attn_kv_a_norm->abs_offset, DS4_N_HEAD_DIM, count, DS4_RMS_EPS) &&
           ds4_gpu_dsv41_quantize(b->kv, DS4_N_HEAD_DIM, count, DS4_V41_BF16))) return false;
-    return ds41_matmul_rows_batch(b->q, m, l->attn_q_b, b->qr, g->tp_rank * q_dim, q_dim, count);
+    return ds41_matmul_rows_batch(b->q, m, l->attn_q_b, b->qr, g->tp_rank * q_dim, q_dim, count) &&
+        ds41_loop_lora_rows(g, DS4_LOOP_WQ_B, b->q, b->qr, count);
 }
 
 static bool ds41_project_rows(ds4_gpu_tensor *out, const ds4_model *m,
@@ -43400,18 +43421,21 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
         (ds41_router_batch(g, m, l, count) &&
          ds41_route_batch(g, m, l, count))) &&
         ((shared_owner && !balance_shared && g->tp_rank != (il & 1u)) ||
-        (((count <= DS4_TP_BATCH_MAX_ROWS &&
+        (((count <= DS4_TP_BATCH_MAX_ROWS && !g->loop_adapting &&
            l->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 && l->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&
            ds4_gpu_dsv41_shared_swiglu(b->shared_mid, b->shared_gate, b->shared_up, m->map, m->size,
                l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset, DS4_N_EMBD, DS4_N_FF_EXP,
                b->norm, DS4_SWIGLU_CLAMP_EXP, count)) ||
           (ds41_matmul_batch(b->shared_gate, m, l->ffn_gate_shexp, b->norm, count, true) &&
            ds41_matmul_batch(b->shared_up, m, l->ffn_up_shexp, b->norm, count, true) &&
+           ds41_loop_lora_rows(g, DS4_LOOP_W1, b->shared_gate, b->norm, count) &&
+           ds41_loop_lora_rows(g, DS4_LOOP_W3, b->shared_up, b->norm, count) &&
            ds4_gpu_swiglu_tensor(b->shared_mid, b->shared_gate, b->shared_up,
                count * DS4_N_FF_EXP, DS4_SWIGLU_CLAMP_EXP, 1.0f) &&
            ds4_gpu_dsv41_quantize(b->shared_mid, DS4_N_FF_EXP, count, DS4_V41_BF16))) &&
          (!shared_down ||
-          ds41_shared_down_batch(b, m, l, count)))) &&
+          (ds41_shared_down_batch(b, m, l, count) &&
+           ds41_loop_lora_rows(g, DS4_LOOP_W2, b->shared, b->shared_mid, count))))) &&
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         (!balance_shared || ds4_gpu_dsv41_shared_mask(b->shared, b->selected,
             DS4_N_EMBD, count, DS4_N_EXPERT, DS4_N_EXPERT_USED, g->tp_rank, il & 1u)) &&
@@ -43570,13 +43594,13 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
             (il == 0 || (il + 1u) % flush_layers == 0))
             ok = ds4_gpu_flush_commands() != 0;
         if (ok && g->loop && pass == 0 && il + 1u == g->loop->core_start)
-            ok = ds41_loop_anchor(g);
+            ok = ds41_loop_anchor(g, g->residual, g->ffn_split, 1);
         if (ok && g->loop && il + 1u == g->loop->core_end) {
             if (pass + 1u < g->loop_passes) {
-                ok = ds41_loop_entry(g, ++pass);
+                ok = ds41_loop_entry(g, g->residual, g->ffn_split, 1, ++pass);
                 il = g->loop->core_start - 1u;
             } else {
-                ok = ds41_loop_coda(g);
+                ok = ds41_loop_coda(g, g->residual, 1);
             }
         }
     }
@@ -44396,6 +44420,17 @@ static uint32_t ds41_short_prefill_count(const ds41_gpu_graph *g, const ds4_weig
     return remaining < DS4_TP_BATCH_MAX_ROWS ? remaining : DS4_TP_BATCH_MAX_ROWS;
 }
 
+/* A looped block prefills a few rows at a time: its repeated passes attend
+ * to their own rows of every earlier token, which layer-major prefill does
+ * not write.  Rows share each weight read, so SSD streaming reads every
+ * routed expert once for the rows instead of once per token. */
+static uint32_t ds41_loop_prefill_count(const ds41_gpu_graph *g, const ds4_weights *w,
+                                        uint32_t remaining) {
+    if (remaining < 2u || getenv("DS4_LOOP_TOKEN_PREFILL") || !ds41_cuda_row_batch_supported(g, w))
+        return 0;
+    return remaining < DS4_TP_BATCH_MAX_ROWS ? remaining : DS4_TP_BATCH_MAX_ROWS;
+}
+
 static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs, const int *tokens, int count,
                                    uint32_t prefill_rows,
                                    const ds4_model *model, const ds4_weights *weights) {
@@ -44483,9 +44518,20 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
             2u * DS4_ENGRAM_COLS, engram[table * rows])) != NULL;
     if (ok) ok = ds4_gpu_tensor_write(g->prefill_tokens, 0, tokens, rows * sizeof(int));
     const uint32_t flush_layers = ds41_decode_flush_layers();
+    /* A loop adapter repeats its block for every row; each distinct graph
+     * (a session, or a verify row's copy) swaps in its pass's raw windows. */
+    ds41_gpu_graph *distinct[DS4_TP_BATCH_MAX_ROWS];
+    int n_distinct = 0;
+    for (int i = 0; g->loop && i < count; i++) {
+        int j = 0;
+        while (j < n_distinct && distinct[j] != graphs[i]) j++;
+        if (j == n_distinct) distinct[n_distinct++] = graphs[i];
+    }
+    uint32_t pass = 0;
     uint32_t il = 0;
     for (; ok && il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *l = &weights->layer[il];
+        for (int j = 0; j < n_distinct; j++) ds41_loop_layer(distinct[j], il, pass, true);
         if (ds41_engram_layer(il)) {
             const unsigned table = il == 1 ? 0 : 1;
             for (int i = 0; i < count; i++) {   /* each table joins at its layer */
@@ -44514,9 +44560,10 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
             if (ok) ok = ds41_attention_project_batch(g, model, l, rows);
         }
         /* One session's consecutive rows publish, index and attend as a batch
-         * on Metal; the CUDA row batches keep the per-row decode kernels. */
+         * on Metal; the CUDA row batches keep the per-row decode kernels.  A
+         * looped block attends row by row: its passes swap raw windows. */
 #ifdef __APPLE__
-        const bool batch_attention = prefill_only;
+        const bool batch_attention = prefill_only && !g->loop;
 #else
         const bool batch_attention = false;
 #endif
@@ -44535,7 +44582,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
         /* rows attended one by one still project their outputs together */
         bool rows_output = false;
 #ifndef DS4_ROCM_BUILD
-        rows_output = !batch_attention &&
+        rows_output = !batch_attention && !g->loop_adapting &&
             l->attn_output_a->type == DS4_TENSOR_Q8_0 &&
             l->attn_output_b->type == DS4_TENSOR_Q8_0 &&
             !getenv("DS4_DISABLE_V41_BATCH_OUTPUT");
@@ -44549,7 +44596,13 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
             row.q = queries[i];
             row.heads = heads[i];
             ok = (batch_attention || ds41_attention(&row, model, l, il, true)) &&
-                (rows_output || ds41_attention_output(&row, model, l, -1, row.block));
+                (rows_output || (g->loop_adapting ?
+                    /* the adapter reads this row's inverse-roped heads and low output */
+                    ds41_attention_low(&row, model, l, -1, false) &&
+                    ds41_loop_lora(g, DS4_LOOP_WO_A, row.low, row.heads) &&
+                    ds41_attention_b(&row, model, l, row.block) &&
+                    ds41_loop_lora(g, DS4_LOOP_WO_B, row.block, row.low) :
+                    ds41_attention_output(&row, model, l, -1, row.block)));
         }
         if (ok && rows_output)
             ok = g->tp_world == 2 ?
@@ -44576,6 +44629,17 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
         else if (ok && batch_queue && il + 1u < DS4_N_LAYER && flush_layers &&
                  (il == 0 || (il + 1u) % flush_layers == 0))
             ok = ds4_gpu_flush_commands() != 0;
+        for (int j = 0; j < n_distinct; j++) ds41_loop_layer(distinct[j], il, pass, false);
+        if (ok && g->loop && pass == 0 && il + 1u == g->loop->core_start)
+            ok = ds41_loop_anchor(g, active.residual, active.ffn_split, rows);
+        if (ok && g->loop && il + 1u == g->loop->core_end) {
+            if (pass + 1u < g->loop_passes) {
+                ok = ds41_loop_entry(g, active.residual, active.ffn_split, rows, ++pass);
+                il = g->loop->core_start - 1u;
+            } else {
+                ok = ds41_loop_coda(g, active.residual, rows);
+            }
+        }
     }
     for (int i = 0; i < count; i++)   /* a failure before layer 1 */
         for (unsigned t = 0; t < 2; t++) if (reads[i][t]) ds4_engram_read_batch_finish(reads[i][t]);
@@ -73740,12 +73804,14 @@ static bool ds41_graph_attach_loop(ds41_gpu_graph *g, const ds4_engine *e) {
     g->loop = loop;
     g->loop_passes = e->loop_passes;
     g->loop_cd_omega = e->loop_cd_omega;
-    g->loop_host = malloc(3u * DS41_LOOP_STREAMS * sizeof(float));
-    g->loop_pre = ds4_gpu_tensor_alloc(DS4_N_HC * 6u * sizeof(float));
-    g->loop_anchor = ds4_gpu_tensor_alloc(DS41_LOOP_STREAMS * sizeof(float));
-    g->loop_x = ds4_gpu_tensor_alloc(DS41_LOOP_WIDE * sizeof(float));
-    g->loop_t = ds4_gpu_tensor_alloc((uint64_t)(loop->max_rank ? loop->max_rank : 1u) * sizeof(float));
-    g->loop_d = ds4_gpu_tensor_alloc(DS41_LOOP_WIDE * sizeof(float));
+    /* Room for a batch of rows: verify blocks and short prefills loop too. */
+    const uint64_t R = DS4_TP_BATCH_MAX_ROWS;
+    g->loop_host = malloc(3u * R * DS41_LOOP_STREAMS * sizeof(float));
+    g->loop_pre = ds4_gpu_tensor_alloc(R * DS4_N_HC * 6u * sizeof(float));
+    g->loop_anchor = ds4_gpu_tensor_alloc(R * DS41_LOOP_STREAMS * sizeof(float));
+    g->loop_x = ds4_gpu_tensor_alloc(R * DS41_LOOP_WIDE * sizeof(float));
+    g->loop_t = ds4_gpu_tensor_alloc(R * (loop->max_rank ? loop->max_rank : 1u) * sizeof(float));
+    g->loop_d = ds4_gpu_tensor_alloc(R * DS41_LOOP_WIDE * sizeof(float));
     bool ok = g->loop_host && g->loop_pre && g->loop_anchor && g->loop_x && g->loop_t && g->loop_d;
     for (uint32_t p = 1; ok && p < e->loop_passes; p++)
         for (uint32_t il = loop->core_start; ok && il < loop->core_end; il++)
@@ -73814,9 +73880,11 @@ static int engine_load_loop(ds4_engine *e, const ds4_engine_options *opt) {
         return 1;
     }
     if (e->tp.active || opt->tp.role != DS4_TP_NONE || e->cuda_tensor_parallel || e->multi_tier ||
-        e->distributed.role != DS4_DISTRIBUTED_NONE || e->support_kind != DS4_SUPPORT_NONE) {
-        fprintf(stderr, "ds4: --loop runs on one GPU, without tensor or pipeline parallelism, "
-                        "MTP or DSpark\n");
+        e->distributed.role != DS4_DISTRIBUTED_NONE ||
+        (e->support_kind != DS4_SUPPORT_NONE &&
+         !(e->support_kind == DS4_SUPPORT_DSPARK && e->dspark_weights.v41))) {
+        fprintf(stderr, "ds4: --loop runs on one GPU, without tensor or pipeline parallelism "
+                        "or legacy MTP\n");
         return 1;
     }
     if (ds4_loop_load(&e->loop, opt->loop_path, err, sizeof(err)) != 0) {
@@ -79471,9 +79539,10 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                 ds41_encoder_release(g, &e->model, &encoder);
             /* A looped block's repeated passes attend to their own rows of every
              * earlier token: only the single-token graph runs them. */
-            const uint32_t short_count = decoder_pending || g->loop ? 0u :
+            const uint32_t short_count = decoder_pending ? 0u : g->loop ?
+                ds41_loop_prefill_count(g, &e->weights, remaining) :
                 ds41_short_prefill_count(g, &e->weights, remaining);
-            const uint32_t count = g->loop ? 1u : short_count ? short_count : g->encoder_resident ?
+            const uint32_t count = short_count ? short_count : g->loop ? 1u : g->encoder_resident ?
                 (remaining - 512u < g->prefill_cap ? remaining - 512u : g->prefill_cap) :
                 ds41_prefill_count(g, remaining);
             const bool defer_decoder = !g->encoder_resident && count >= 16384u &&
