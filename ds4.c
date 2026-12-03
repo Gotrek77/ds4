@@ -41348,7 +41348,8 @@ typedef struct {
     float loop_cd_omega;
     bool loop_adapting;
     ds4_gpu_tensor *loop_window[DS4_LOOP_MAX_PASSES - 1][40];
-    ds4_gpu_tensor *loop_pre;
+    ds4_gpu_tensor *loop_pre, *loop_anchor;          /* the block's entry state */
+    ds4_gpu_tensor *loop_x, *loop_t, *loop_d;        /* LoRA input, rank and delta rows */
     float *loop_host;
 #define DS41_FIELD(name, count) ds4_gpu_tensor *name;
     DS41_SCRATCH(DS41_FIELD)
@@ -41401,6 +41402,10 @@ static void ds41_graph_free(ds41_gpu_graph *g) {
     for (uint32_t p = 0; p < DS4_LOOP_MAX_PASSES - 1; p++)
         for (uint32_t i = 0; i < 40; i++) ds4_gpu_tensor_free(g->loop_window[p][i]);
     ds4_gpu_tensor_free(g->loop_pre);
+    ds4_gpu_tensor_free(g->loop_anchor);
+    ds4_gpu_tensor_free(g->loop_x);
+    ds4_gpu_tensor_free(g->loop_t);
+    ds4_gpu_tensor_free(g->loop_d);
     free(g->loop_host);
     for (uint32_t i = 0; i < 4; i++) {
         ds4_gpu_tensor_free(g->compressed[i]);
@@ -41675,11 +41680,11 @@ static bool ds41_bf16(ds4_gpu_tensor *x, uint32_t width) {
 
 /* ---- Loop adapter (ds4_loop.h) on the single-token graph.
  *
- * The adapter's arithmetic is small next to a layer: rank-16 LoRA products
- * and a per-token mix of four HC streams.  It runs on the host, between the
- * GPU commands of the step, reading and writing the graph's own tensors, so
- * every backend runs the same exact arithmetic as the reference plugin and
- * no layer kernel changes.  Each site drains the queued commands first. */
+ * The LoRA products run on the GPU from the adapter's device pack, queued
+ * with the layer's own kernels: the input row is copied and rounded to BF16,
+ * multiplied through A^T and B^T in F32, and the BF16 delta is added to the
+ * BF16 projection.  The entry mix and LoopCD act on the four HC streams once
+ * per pass and run on the host, which drains the queue there only. */
 #define DS41_LOOP_STREAMS ((size_t)DS4_N_HC * DS4_N_EMBD)
 #define DS41_LOOP_WIDE ((size_t)DS4_N_HEAD * DS4_N_HEAD_DIM)   /* widest site vector */
 
@@ -41699,21 +41704,35 @@ static bool ds41_loop_write(ds4_gpu_tensor *t, const float *src, size_t n) {
     return ok;
 }
 
-/* out += the site's LoRA delta of in, when the current layer and pass adapt it. */
+/* out += the site's LoRA delta of in, when the current layer and pass adapt
+ * it: bf16(bf16(out) + bf16((bf16(in) A) B)) per group. */
 static bool ds41_loop_lora(ds41_gpu_graph *g, ds4_loop_site site,
                            ds4_gpu_tensor *out, const ds4_gpu_tensor *in) {
     if (!g->loop_adapting) return true;
     const ds4_loop_lora *l = ds4_loop_lora_for(g->loop, g->loop_layer, g->loop_pass,
                                                g->loop_passes, site);
     if (!l) return true;
-    float *x = g->loop_host + 3u * DS41_LOOP_STREAMS, *y = x + DS41_LOOP_WIDE;
-    const size_t n_in = (size_t)l->groups * l->in, n_out = (size_t)l->groups * l->out;
-    if (!ds41_loop_read(in, x, n_in) || !ds41_loop_read(out, y, n_out)) return false;
-    /* Projection inputs are BF16 in the reference; some of ds4's are rounded
-     * only inside the consuming kernel. */
-    for (size_t i = 0; i < n_in; i++) x[i] = ds4_loop_bf16(x[i]);
-    ds4_loop_lora_add(g->loop, l, x, y);
-    return ds41_loop_write(out, y, n_out);
+    const ds4_loop *loop = g->loop;
+    const uint64_t in_bytes = (uint64_t)l->in * sizeof(float);
+    const uint64_t out_bytes = (uint64_t)l->out * sizeof(float);
+    bool ok = true;
+    for (uint32_t gi = 0; ok && gi < l->groups; gi++) {
+        ds4_gpu_tensor *y = l->groups == 1 ? out : ds4_gpu_tensor_view(out, gi * out_bytes, out_bytes);
+        ok = y && ds4_gpu_tensor_copy(g->loop_x, 0, in, gi * in_bytes, in_bytes) &&
+            ds4_gpu_dsv41_quantize(g->loop_x, l->in, 1, DS4_V41_BF16) &&
+            ds4_gpu_matmul_f32_tensor(g->loop_t, loop->pack, loop->pack_bytes,
+                l->a_off + (uint64_t)gi * l->in * l->rank * sizeof(float),
+                l->in, l->rank, g->loop_x, 1) &&
+            ds4_gpu_matmul_f32_tensor(g->loop_d, loop->pack, loop->pack_bytes,
+                l->b_off + (uint64_t)gi * l->rank * l->out * sizeof(float),
+                l->rank, l->out, g->loop_t, 1) &&
+            ds4_gpu_dsv41_quantize(g->loop_d, l->out, 1, DS4_V41_BF16) &&
+            ds4_gpu_dsv41_quantize(y, l->out, 1, DS4_V41_BF16) &&
+            ds4_gpu_add_tensor(y, y, g->loop_d, l->out) &&
+            ds4_gpu_dsv41_quantize(y, l->out, 1, DS4_V41_BF16);
+        if (y && y != out) ds4_gpu_tensor_free(y);
+    }
+    return ok;
 }
 
 /* Before layer il of a pass: route its LoRA sites and, on a repeated pass of
@@ -41746,17 +41765,19 @@ static bool ds41_loop_copy(ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint6
 }
 
 /* After the layer before the block: the anchor streams every repeated pass
- * mixes with, and the HC weights the block's first layer reads. */
+ * mixes with, and the HC weights the block's first layer reads.  Both stay
+ * on the device until the entry mix needs them. */
 static bool ds41_loop_anchor(ds41_gpu_graph *g) {
     return ds41_loop_copy(g->loop_pre, g->ffn_split, DS4_N_HC * 6u * sizeof(float)) &&
-        ds41_loop_read(g->residual, g->loop_host, DS41_LOOP_STREAMS);
+        ds41_loop_copy(g->loop_anchor, g->residual, DS41_LOOP_STREAMS * sizeof(float));
 }
 
 /* After pass - 1 of the block: start pass from the entry mix of the anchor
  * and that pass's output, which is kept as LoopCD's reference. */
 static bool ds41_loop_entry(ds41_gpu_graph *g, uint32_t pass) {
     float *anchor = g->loop_host, *prev = anchor + DS41_LOOP_STREAMS, *cur = prev + DS41_LOOP_STREAMS;
-    if (!ds41_loop_read(g->residual, prev, DS41_LOOP_STREAMS)) return false;
+    if (!ds41_loop_read(g->residual, prev, DS41_LOOP_STREAMS) ||
+        (pass == 1 && !ds41_loop_read(g->loop_anchor, anchor, DS41_LOOP_STREAMS))) return false;
     ds4_loop_entry_apply(g->loop, ds4_loop_entry_for_pass(g->loop, pass), anchor, prev, cur);
     return ds41_loop_write(g->residual, cur, DS41_LOOP_STREAMS) &&
         ds41_loop_copy(g->ffn_split, g->loop_pre, DS4_N_HC * 6u * sizeof(float));
@@ -74145,9 +74166,13 @@ static bool ds41_graph_attach_loop(ds41_gpu_graph *g, const ds4_engine *e) {
     g->loop = loop;
     g->loop_passes = e->loop_passes;
     g->loop_cd_omega = e->loop_cd_omega;
-    g->loop_host = malloc((3u * DS41_LOOP_STREAMS + 2u * DS41_LOOP_WIDE) * sizeof(float));
+    g->loop_host = malloc(3u * DS41_LOOP_STREAMS * sizeof(float));
     g->loop_pre = ds4_gpu_tensor_alloc(DS4_N_HC * 6u * sizeof(float));
-    bool ok = g->loop_host && g->loop_pre;
+    g->loop_anchor = ds4_gpu_tensor_alloc(DS41_LOOP_STREAMS * sizeof(float));
+    g->loop_x = ds4_gpu_tensor_alloc(DS41_LOOP_WIDE * sizeof(float));
+    g->loop_t = ds4_gpu_tensor_alloc((uint64_t)(loop->max_rank ? loop->max_rank : 1u) * sizeof(float));
+    g->loop_d = ds4_gpu_tensor_alloc(DS41_LOOP_WIDE * sizeof(float));
+    bool ok = g->loop_host && g->loop_pre && g->loop_anchor && g->loop_x && g->loop_t && g->loop_d;
     for (uint32_t p = 1; ok && p < e->loop_passes; p++)
         for (uint32_t il = loop->core_start; ok && il < loop->core_end; il++)
             ok = (g->loop_window[p - 1u][il] = ds4_gpu_tensor_alloc(128u * 512u * sizeof(float))) != NULL;
@@ -74226,6 +74251,20 @@ static int engine_load_loop(ds4_engine *e, const ds4_engine_options *opt) {
     }
     if (!ds41_loop_compatible(e->loop, err, sizeof(err))) {
         fprintf(stderr, "ds4: loop adapter %s: %s\n", opt->loop_path, err);
+        return 1;
+    }
+    /* The LoRA matrices run on the device from one page-aligned pack, wrapped
+     * like an auxiliary model (unified-memory devices read it in place). */
+    if (ds4_loop_pack(e->loop) != 0 ||
+#if defined(__APPLE__)
+        !ds4_gpu_set_model_map_range(e->loop->pack, e->loop->pack_bytes, 0,
+                                     e->loop->pack_bytes, e->loop->pack_bytes)
+#else
+        !ds4_gpu_set_aux_model_map_range(e->loop->pack, e->loop->pack_bytes, 0,
+                                         e->loop->pack_bytes)
+#endif
+        ) {
+        fprintf(stderr, "ds4: failed to map the loop adapter for the GPU\n");
         return 1;
     }
     e->loop_passes = opt->loop_passes > 0 ? (uint32_t)opt->loop_passes : 2u;

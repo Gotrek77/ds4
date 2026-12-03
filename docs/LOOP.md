@@ -54,12 +54,12 @@ The same options work with `ds4-server` and `ds4-agent`.
 
 ## How it runs, and its limits
 
-- **The adapter's arithmetic runs on the host.** Every adapted projection
-  drains the GPU queue, reads its input and output, adds the BF16-rounded
-  low-rank correction and writes the output back. Every backend therefore
-  runs the reference arithmetic without new kernels. The cost is a few
-  milliseconds per token and the loss of queued-layer overlap inside the
-  adapted layers.
+- **Where the adapter's arithmetic runs.** The LoRA corrections run on the
+  GPU, queued with the layer's own kernels, from a transposed copy of the
+  adapter. Unified-memory devices such as DGX Spark read that copy in place.
+  The entry mix and LoopCD act on the four HC streams once per pass and run
+  on the host. That costs one GPU sync per token with LoopCD off, and two
+  with it on.
 - **Each extra pass costs about 30% more layer work per token.** It adds 12
   layer passes to the stock 40. With SSD streaming it can also add expert
   reads, because the repeated pass may route to other experts.
