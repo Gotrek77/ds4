@@ -66,16 +66,23 @@ The same options work with `ds4-server` and `ds4-agent`.
 - **Prefill is token-major.** A repeated pass attends to the rows that the
   same pass wrote for every earlier token, which only the single-token graph
   produces. Long prompts therefore prefill at decode speed.
-- **Saved sessions rebuild.** A saved session or disk KV entry does not hold
-  the repeated pass's windows, so loading one rebuilds the saved tokens by
-  prefill.
+- **Sessions are not saved.** A saved session or disk KV entry has no room
+  for the repeated pass's windows, and its looped rows would load as stock
+  state in a run without the adapter. Sessions with a loop are therefore not
+  saved. A stock entry that is loaded is rebuilt from its tokens by prefill.
 - **One GPU only.** The adapter does not combine with tensor or pipeline
   parallelism, or with MTP or DSpark, whose drafters read the stock layer
   schedule. Server sessions with a loop are decoded one after another
   instead of in a native batch.
-- **Layout checks.** The adapter must cover layers that only read earlier
-  caches. With V4.1 that means everything from layer 21 on. The engine
-  checks this, and every LoRA shape, when it loads the file.
+- **Layout checks.** When it loads the file, the engine checks four things:
+  - the block and the layers after it only read earlier caches (with V4.1,
+    everything from layer 21 on);
+  - the block starts at a layer that selects its own compressed rows;
+  - final layers follow the block;
+  - every LoRA shape matches the projection it modifies.
+
+  Control adapters, which also adapt the first pass, are refused by the
+  converter.
 
 The adapter was trained against the full-precision model. Whether it helps
 ds4's Q2 quantization as it helped the 1.75-bit sushi pack has to be
