@@ -69,10 +69,16 @@ The same options work with `ds4-server`, `ds4-agent`, `ds4-bench` and `ds4-eval`
   backends with row batches (CUDA with SSD streaming, as on DGX Spark) and one
   token per step elsewhere. `DS4_LOOP_TOKEN_PREFILL=1` forces one token per
   step for comparison.
-- **Sessions are not saved.** A saved session or disk KV entry has no room
-  for the repeated pass's windows, and its looped rows would load as stock
-  state in a run without the adapter. Sessions with a loop are therefore not
-  saved. A stock entry that is loaded is rebuilt from its tokens by prefill.
+- **Saved sessions are tagged with the loop configuration.** A saved
+  session or disk KV entry also holds the repeated passes' raw windows, and
+  its header carries a tag computed from the adapter file, the pass count
+  and the LoopCD strength. A session loads directly only under the same tag.
+  Otherwise, whether it was saved stock and loaded looped or the reverse, or
+  with another adapter, pass count or LoopCD, it is rebuilt from its tokens
+  by prefill. `ds4-server` keeps looped disk entries in a
+  `loop-<tag>` subdirectory of `--kv-disk-dir`, so they never replace stock
+  entries for the same text. Each subdirectory has its own
+  `--kv-disk-space-mb` budget.
 - **One GPU only, DSpark allowed.** The adapter does not combine with tensor
   or pipeline parallelism or with legacy MTP. V4.1 DSpark works with it:
   draft blocks are verified through the looped rows, and a rejected block

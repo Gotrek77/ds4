@@ -90,6 +90,7 @@ typedef struct {
     void *pack;                      /* page-aligned device pack, see ds4_loop_pack */
     uint64_t pack_bytes;
     uint32_t max_rank;
+    uint32_t file_hash;              /* FNV-1a of the adapter file: identifies saved loop state */
 } ds4_loop;
 
 int ds4_loop_load(ds4_loop **out, const char *path, char *err, size_t errlen);
