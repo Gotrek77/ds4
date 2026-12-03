@@ -57,10 +57,13 @@ typedef enum {
 typedef struct {
     uint32_t groups, in, rank, out;
     float *a, *b;
-    /* In the device pack: group g's A^T [rank][in] at a_off + g * in * rank
-     * floats and its B^T [out][rank] at b_off + g * rank * out floats, the
-     * row-major [out][in] layout of model weights for matrix-vector kernels. */
+    /* In the device pack, one matrix pair in the row-major [out][in] layout
+     * of model weights: A^T [dev_rank][dev_in] at a_off and B^T
+     * [dev_out][dev_rank] at b_off.  Groups are laid out block-diagonally
+     * (dev_in = groups * in, dev_rank = groups * rank, dev_out = groups * out),
+     * so a grouped site is two products, not two per group. */
     uint64_t a_off, b_off;
+    uint32_t dev_in, dev_rank, dev_out;
 } ds4_loop_lora;
 
 typedef struct {

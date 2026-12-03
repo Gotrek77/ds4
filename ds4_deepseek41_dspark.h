@@ -364,9 +364,7 @@ static bool ds41_dspark_verify_ready(const ds41_dspark *d, const ds41_gpu_graph 
 static bool ds41_dspark_verify_rows(ds41_dspark *d, ds41_gpu_graph *g, uint32_t count,
                                     ds41_gpu_graph **graphs) {
     const uint64_t kv = DS4_N_HEAD_DIM * 4u, feature = DS4_N_EMBD * 4u;
-    if (g->loop && !d->old_loop_raw &&
-        !(d->old_loop_raw = ds4_gpu_tensor_alloc((uint64_t)(DS4_LOOP_MAX_PASSES - 1u) * 40u *
-                                                  DS41_VERIFY_ROWS * kv))) return false;
+    if (g->loop && !d->old_loop_raw) return false;   /* allocated with the session's loop state */
     bool ok = true;
     d->verify_start = g->pos;
     d->verify_count = 0;
