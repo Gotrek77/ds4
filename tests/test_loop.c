@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L   /* mkdtemp */
 #include "ds4_loop.h"
 
 #include <math.h>
@@ -90,8 +91,19 @@ static void test_bf16(void) {
     CHECK(ds4_loop_bf16(1.0f + 1.0f / 256.0f) == 1.0f);           /* tie -> even */
     CHECK(ds4_loop_bf16(1.0f + 3.0f / 256.0f) == 1.0f + 4.0f / 256.0f);
     CHECK(ds4_loop_bf16(-2.5f) == -2.5f);
-    CHECK(isnan(ds4_loop_bf16(NAN)));
-    CHECK(isinf(ds4_loop_bf16(INFINITY)));
+    /* Bit patterns, not isnan/isinf: the engine and this test build with
+     * -ffast-math, which may fold float classification away. */
+    const uint32_t nan_bits = 0x7fc00001u, inf_bits = 0x7f800000u;
+    float v;
+    uint32_t u;
+    memcpy(&v, &nan_bits, 4);
+    v = ds4_loop_bf16(v);
+    memcpy(&u, &v, 4);
+    CHECK((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0);
+    memcpy(&v, &inf_bits, 4);
+    v = ds4_loop_bf16(v);
+    memcpy(&u, &v, 4);
+    CHECK(u == inf_bits);
 }
 
 static void test_entry(const ds4_loop *loop) {
