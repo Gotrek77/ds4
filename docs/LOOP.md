@@ -1,0 +1,82 @@
+# Recurrent-depth loop adapters (DeepSeek V4.1 Flash)
+
+A loop adapter runs a block of middle layers more than once per token,
+without changing the model's weights. The published "Looped DeepSeek V4.1
+Flash" adapter (`R5-A`, 35.4M parameters) repeats layers 24–35 once more
+before the final layers 36–39. It adds three things to the stock model:
+
+- **An entry mix before the repeated pass.** It combines the streams that
+  entered the block with the first pass's output.
+- **Low-rank (LoRA) corrections on eight projections of every adapted
+  layer.** The projections are the four attention projections, the grouped
+  output projection and the three shared-expert matrices. Core layers use
+  them on the repeated pass only; the final layers use them whenever the
+  block is looped.
+- **Optional LoopCD before the final layers.** LoopCD pushes the last pass's
+  output a little further away from the previous pass's.
+
+With one pass the model is the stock model. The author's write-up and
+benchmarks are in [jasontitus/dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval).
+That kit and the vLLM `dsv41_loop` plugin in it are the reference this
+implementation follows.
+
+## Getting and converting an adapter
+
+The adapter is published as a sushi export directory. Convert it once:
+
+```sh
+mkdir -p loop-adapter
+curl -fL https://github.com/jasontitus/dsv41-loop-eval/releases/latest/download/dsv41-loop-adapter-r5a-000300.tar.gz \
+  | tar xz -C loop-adapter
+python3 gguf-tools/loop_adapter.py loop-adapter/adapters/r5a-000300 gguf/r5a-000300.ds4loop
+```
+
+The archive also holds the vLLM plugin, which ds4 does not use.
+
+The converter needs only the Python standard library. It also reads trainer
+checkpoints (`loop_config.json` + `loop.safetensors`).
+`python3 gguf-tools/loop_adapter.py --self-test` checks it against both layouts.
+
+## Running
+
+```sh
+./ds4 -m gguf/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf --ssd-streaming \
+  --loop gguf/r5a-000300.ds4loop -p "..."
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--loop FILE` | Converted adapter |
+| `--loop-passes N` | Passes of the block. Default 2. The author measured 3 passes as worse than 2. |
+| `--loop-cd F` | LoopCD strength, 0 to disable (default). The author uses 0.3 for the 1.75-bit Mac pack and leaves it off at full precision, where it scored lower. |
+
+The same options work with `ds4-server` and `ds4-agent`.
+
+## How it runs, and its limits
+
+- **The adapter's arithmetic runs on the host.** Every adapted projection
+  drains the GPU queue, reads its input and output, adds the BF16-rounded
+  low-rank correction and writes the output back. Every backend therefore
+  runs the reference arithmetic without new kernels. The cost is a few
+  milliseconds per token and the loss of queued-layer overlap inside the
+  adapted layers.
+- **Each extra pass costs about 30% more layer work per token.** It adds 12
+  layer passes to the stock 40. With SSD streaming it can also add expert
+  reads, because the repeated pass may route to other experts.
+- **Prefill is token-major.** A repeated pass attends to the rows that the
+  same pass wrote for every earlier token, which only the single-token graph
+  produces. Long prompts therefore prefill at decode speed.
+- **Saved sessions rebuild.** A saved session or disk KV entry does not hold
+  the repeated pass's windows, so loading one rebuilds the saved tokens by
+  prefill.
+- **One GPU only.** The adapter does not combine with tensor or pipeline
+  parallelism, or with MTP or DSpark, whose drafters read the stock layer
+  schedule. Server sessions with a loop are decoded one after another
+  instead of in a native batch.
+- **Layout checks.** The adapter must cover layers that only read earlier
+  caches. With V4.1 that means everything from layer 21 on. The engine
+  checks this, and every LoRA shape, when it loads the file.
+
+The adapter was trained against the full-precision model. Whether it helps
+ds4's Q2 quantization as it helped the 1.75-bit sushi pack has to be
+measured.
