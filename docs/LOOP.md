@@ -50,7 +50,7 @@ checkpoints (`loop_config.json` + `loop.safetensors`).
 | `--loop-passes N` | Passes of the block. Default 2. The author measured 3 passes as worse than 2. |
 | `--loop-cd F` | LoopCD strength, 0 to disable (default). The author uses 0.3 for the 1.75-bit Mac pack and leaves it off at full precision, where it scored lower. |
 
-The same options work with `ds4-server` and `ds4-agent`.
+The same options work with `ds4-server`, `ds4-agent`, `ds4-bench` and `ds4-eval`.
 
 ## How it runs, and its limits
 

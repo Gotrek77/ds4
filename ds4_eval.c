@@ -1174,6 +1174,9 @@ typedef struct {
 typedef struct {
     const char *model_path;
     const char *mtp_path;
+    const char *loop_path;
+    int loop_passes;
+    float loop_cd_omega;
     const char *trace_path;
     const char *regrade_trace_path;
     const char *case_sequence;
@@ -1657,6 +1660,12 @@ static eval_config parse_options(int argc, char **argv) {
             c.model_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--mtp-model")) {
             c.mtp_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--loop")) {
+            c.loop_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--loop-passes")) {
+            c.loop_passes = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--loop-cd")) {
+            c.loop_cd_omega = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 4.0f);
         } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx")) {
             c.ctx_size = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens")) {
@@ -4790,6 +4799,9 @@ int main(int argc, char **argv) {
     ds4_engine_options opt = {
         .model_path = cfg.model_path,
         .mtp_path = cfg.mtp_path,
+        .loop_path = cfg.loop_path,
+        .loop_passes = cfg.loop_passes,
+        .loop_cd_omega = cfg.loop_cd_omega,
         .backend = cfg.backend,
         .n_threads = cfg.threads,
         .context_size = cfg.ctx_size > 0 ? cfg.ctx_size : 0,
