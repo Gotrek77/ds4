@@ -18,6 +18,8 @@ struct ds41_dspark {
     float *host_logits, *draft_probs;
     ds4_gpu_tensor *verify_residual, *verify_pre, *verify_logits, *verify_pool;
     ds4_gpu_tensor *old_raw, *old_features;
+    /* A loop adapter's repeated-pass windows, saved like old_raw. */
+    ds4_gpu_tensor *old_loop_raw;
     uint32_t old_positions[3][DS41_VERIFY_ROWS];
     ds41_gpu_graph verified[DS41_VERIFY_ROWS + 1u];
     float *host_verified;
@@ -49,6 +51,7 @@ static void ds41_dspark_free(ds41_dspark *d) {
     ds4_gpu_tensor_free(d->tokens);
     ds4_gpu_tensor_free(d->markov_logits); ds4_gpu_tensor_free(d->confidence_input);
     ds4_gpu_tensor_free(d->confidence);
+    ds4_gpu_tensor_free(d->old_loop_raw);
     for (unsigned i = 0; i <= DS41_VERIFY_ROWS; i++) {
         ds41_gpu_graph *g = &d->verified[i];
         ds4_gpu_tensor_free(g->residual); ds4_gpu_tensor_free(g->pre);
@@ -361,6 +364,9 @@ static bool ds41_dspark_verify_ready(const ds41_dspark *d, const ds41_gpu_graph 
 static bool ds41_dspark_verify_rows(ds41_dspark *d, ds41_gpu_graph *g, uint32_t count,
                                     ds41_gpu_graph **graphs) {
     const uint64_t kv = DS4_N_HEAD_DIM * 4u, feature = DS4_N_EMBD * 4u;
+    if (g->loop && !d->old_loop_raw &&
+        !(d->old_loop_raw = ds4_gpu_tensor_alloc((uint64_t)(DS4_LOOP_MAX_PASSES - 1u) * 40u *
+                                                  DS41_VERIFY_ROWS * kv))) return false;
     bool ok = true;
     d->verify_start = g->pos;
     d->verify_count = 0;
@@ -371,6 +377,11 @@ static bool ds41_dspark_verify_rows(ds41_dspark *d, ds41_gpu_graph *g, uint32_t 
         for (uint32_t il = 0; ok && i < count && il < 40; il++)
             ok = ds4_gpu_tensor_copy(d->old_raw, (il * DS41_VERIFY_ROWS + i) * kv,
                 g->window[il], slot * kv, kv);
+        for (uint32_t p = 1; ok && i < count && g->loop && p < g->loop_passes; p++)
+            for (uint32_t il = g->loop->core_start; ok && il < g->loop->core_end; il++)
+                ok = ds4_gpu_tensor_copy(d->old_loop_raw,
+                    (((p - 1u) * 40u + il) * DS41_VERIFY_ROWS + i) * kv,
+                    g->loop_window[p - 1u][il], slot * kv, kv);
         for (uint32_t stage = 0; ok && i < count && stage < 3; stage++) {
             d->old_positions[stage][i] = d->positions[stage][slot];
             ok = ds4_gpu_tensor_copy(d->old_features, (stage * DS41_VERIFY_ROWS + i) * feature,
@@ -466,6 +477,10 @@ static DS4_MAYBE_UNUSED bool ds41_dspark_commit(ds41_dspark *d, ds41_gpu_graph *
         for (uint32_t il = 0; ok && il < 40; il++)
             ok = ds4_gpu_tensor_copy(g->window[il], slot * kv,
                 d->old_raw, (il * DS41_VERIFY_ROWS + i) * kv, kv);
+        for (uint32_t p = 1; ok && g->loop && p < g->loop_passes; p++)
+            for (uint32_t il = g->loop->core_start; ok && il < g->loop->core_end; il++)
+                ok = ds4_gpu_tensor_copy(g->loop_window[p - 1u][il], slot * kv,
+                    d->old_loop_raw, (((p - 1u) * 40u + il) * DS41_VERIFY_ROWS + i) * kv, kv);
         for (uint32_t stage = 0; ok && stage < 3; stage++) {
             ok = ds4_gpu_tensor_copy(d->target[stage], slot * feature,
                 d->old_features, (stage * DS41_VERIFY_ROWS + i) * feature, feature);

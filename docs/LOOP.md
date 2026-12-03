@@ -63,16 +63,22 @@ The same options work with `ds4-server` and `ds4-agent`.
 - **Each extra pass costs about 30% more layer work per token.** It adds 12
   layer passes to the stock 40. With SSD streaming it can also add expert
   reads, because the repeated pass may route to other experts.
-- **Prefill is token-major.** A repeated pass attends to the rows that the
-  same pass wrote for every earlier token, which only the single-token graph
-  produces. Long prompts therefore prefill at decode speed.
+- **Prefill runs a few rows at a time.** A repeated pass attends to the
+  rows that the same pass wrote for every earlier token. Layer-major prefill
+  does not write them, so a looped session prefills eight rows per step on
+  backends with row batches (CUDA with SSD streaming, as on DGX Spark) and one
+  token per step elsewhere. `DS4_LOOP_TOKEN_PREFILL=1` forces one token per
+  step for comparison.
 - **Sessions are not saved.** A saved session or disk KV entry has no room
   for the repeated pass's windows, and its looped rows would load as stock
   state in a run without the adapter. Sessions with a loop are therefore not
   saved. A stock entry that is loaded is rebuilt from its tokens by prefill.
-- **One GPU only.** The adapter does not combine with tensor or pipeline
-  parallelism, or with MTP or DSpark, whose drafters read the stock layer
-  schedule. Server sessions with a loop are decoded one after another
+- **One GPU only, DSpark allowed.** The adapter does not combine with tensor
+  or pipeline parallelism or with legacy MTP. V4.1 DSpark works with it:
+  draft blocks are verified through the looped rows, and a rejected block
+  restores the repeated pass's windows as well. The drafter reads target
+  features captured from the looped model, so its acceptance can differ from
+  the stock model's. Server sessions with a loop are decoded one after another
   instead of in a native batch.
 - **Layout checks.** When it loads the file, the engine checks four things:
   - the block and the layers after it only read earlier caches (with V4.1,
