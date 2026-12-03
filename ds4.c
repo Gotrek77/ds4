@@ -74307,9 +74307,10 @@ static bool ds41_loop_compatible(const ds4_loop *loop, char *err, size_t errlen)
 }
 #endif
 
-/* The loop adapter runs in the V4.1 single-token graph on one GPU.  DSpark
- * and MTP drafters read features of the stock layer schedule, and tensor or
- * pipeline parallelism splits the block, so neither is combined with it. */
+/* The loop adapter runs in the V4.1 graph on one GPU.  Tensor or pipeline
+ * parallelism splits the block and legacy MTP reads features of the stock
+ * layer schedule, so neither is combined with it; V4.1 DSpark verifies its
+ * drafts through the looped rows. */
 static int engine_load_loop(ds4_engine *e, const ds4_engine_options *opt) {
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     char err[320];
