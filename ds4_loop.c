@@ -78,29 +78,35 @@ int ds4_loop_pack(ds4_loop *loop) {
         for (uint32_t s = 0; s < DS4_LOOP_SITES; s++) {
             ds4_loop_lora *l = &loop->layer[il].site[s];
             if (!l->a) continue;
+            l->dev_in = l->groups * l->in;
+            l->dev_rank = l->groups * l->rank;
+            l->dev_out = l->groups * l->out;
             l->a_off = bytes;
-            bytes += ((uint64_t)l->groups * l->in * l->rank * sizeof(float) + align - 1) / align * align;
+            bytes += ((uint64_t)l->dev_rank * l->dev_in * sizeof(float) + align - 1) / align * align;
             l->b_off = bytes;
-            bytes += ((uint64_t)l->groups * l->rank * l->out * sizeof(float) + align - 1) / align * align;
-            if (l->rank > loop->max_rank) loop->max_rank = l->rank;
+            bytes += ((uint64_t)l->dev_out * l->dev_rank * sizeof(float) + align - 1) / align * align;
+            if (l->dev_rank > loop->max_rank) loop->max_rank = l->dev_rank;
         }
     const long page = sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 16384;
     bytes = bytes ? (bytes + (uint64_t)page - 1) / (uint64_t)page * (uint64_t)page : (uint64_t)page;
+    /* An anonymous mapping is zero-filled: the off-diagonal blocks stay zero. */
     void *map = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (map == MAP_FAILED) return 1;
     for (uint32_t il = 0; il < DS4_LOOP_MAX_LAYERS; il++)
         for (uint32_t s = 0; s < DS4_LOOP_SITES; s++) {
             const ds4_loop_lora *l = &loop->layer[il].site[s];
             if (!l->a) continue;
+            float *at = (float *)((char *)map + l->a_off);
+            float *bt = (float *)((char *)map + l->b_off);
             for (uint32_t g = 0; g < l->groups; g++) {
                 const float *a = l->a + (size_t)g * l->in * l->rank;
                 const float *b = l->b + (size_t)g * l->rank * l->out;
-                float *at = (float *)((char *)map + l->a_off) + (size_t)g * l->in * l->rank;
-                float *bt = (float *)((char *)map + l->b_off) + (size_t)g * l->rank * l->out;
-                for (uint32_t i = 0; i < l->in; i++)
-                    for (uint32_t k = 0; k < l->rank; k++) at[(size_t)k * l->in + i] = a[(size_t)i * l->rank + k];
                 for (uint32_t k = 0; k < l->rank; k++)
-                    for (uint32_t o = 0; o < l->out; o++) bt[(size_t)o * l->rank + k] = b[(size_t)k * l->out + o];
+                    for (uint32_t i = 0; i < l->in; i++)
+                        at[(size_t)(g * l->rank + k) * l->dev_in + g * l->in + i] = a[(size_t)i * l->rank + k];
+                for (uint32_t o = 0; o < l->out; o++)
+                    for (uint32_t k = 0; k < l->rank; k++)
+                        bt[(size_t)(g * l->out + o) * l->dev_rank + g * l->rank + k] = b[(size_t)k * l->out + o];
             }
         }
     loop->pack = map;

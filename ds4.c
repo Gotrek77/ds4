@@ -41704,37 +41704,44 @@ static bool ds41_loop_write(ds4_gpu_tensor *t, const float *src, size_t n) {
     return ok;
 }
 
+/* One F32 matrix-vector product per row from the adapter's device pack.
+ * Row by row keeps the exact F32 kernel: a multi-row product would take the
+ * backend's GEMM, which CUDA runs in TF32. */
+static bool ds41_loop_matvec(ds4_gpu_tensor *out, const ds4_loop *loop, uint64_t offset,
+                             uint32_t in_dim, uint32_t out_dim, ds4_gpu_tensor *x, uint32_t rows) {
+    bool ok = true;
+    for (uint32_t r = 0; ok && r < rows; r++) {
+        ds4_gpu_tensor *xr = rows == 1 ? x :
+            ds4_gpu_tensor_view(x, (uint64_t)r * in_dim * sizeof(float), (uint64_t)in_dim * sizeof(float));
+        ds4_gpu_tensor *yr = rows == 1 ? out :
+            ds4_gpu_tensor_view(out, (uint64_t)r * out_dim * sizeof(float), (uint64_t)out_dim * sizeof(float));
+        ok = xr && yr && ds4_gpu_matmul_f32_tensor(yr, loop->pack, loop->pack_bytes, offset,
+                                                   in_dim, out_dim, xr, 1);
+        if (xr && xr != x) ds4_gpu_tensor_free(xr);
+        if (yr && yr != out) ds4_gpu_tensor_free(yr);
+    }
+    return ok;
+}
+
 /* out += the site's LoRA delta of in for `rows` consecutive rows, when the
  * current layer and pass adapt it: bf16(bf16(out) + bf16((bf16(in) A) B)).
- * A grouped site (wo_a) takes one row at a time. */
+ * Grouped sites are block-diagonal in the pack: one product per row. */
 static bool ds41_loop_lora_rows(ds41_gpu_graph *g, ds4_loop_site site,
                                 ds4_gpu_tensor *out, const ds4_gpu_tensor *in, uint32_t rows) {
     if (!g->loop_adapting) return true;
     const ds4_loop_lora *l = ds4_loop_lora_for(g->loop, g->loop_layer, g->loop_pass,
                                                g->loop_passes, site);
     if (!l) return true;
-    if (rows < 1 || rows > DS4_TP_BATCH_MAX_ROWS || (l->groups > 1 && rows != 1)) return false;
+    if (rows < 1 || rows > DS4_TP_BATCH_MAX_ROWS) return false;
     const ds4_loop *loop = g->loop;
-    const uint64_t in_bytes = (uint64_t)l->in * sizeof(float);
-    const uint64_t out_bytes = (uint64_t)l->out * sizeof(float);
-    bool ok = true;
-    for (uint32_t gi = 0; ok && gi < l->groups; gi++) {
-        ds4_gpu_tensor *y = l->groups == 1 ? out : ds4_gpu_tensor_view(out, gi * out_bytes, out_bytes);
-        ok = y && ds4_gpu_tensor_copy(g->loop_x, 0, in, gi * in_bytes, rows * in_bytes) &&
-            ds4_gpu_dsv41_quantize(g->loop_x, l->in, rows, DS4_V41_BF16) &&
-            ds4_gpu_matmul_f32_tensor(g->loop_t, loop->pack, loop->pack_bytes,
-                l->a_off + (uint64_t)gi * l->in * l->rank * sizeof(float),
-                l->in, l->rank, g->loop_x, rows) &&
-            ds4_gpu_matmul_f32_tensor(g->loop_d, loop->pack, loop->pack_bytes,
-                l->b_off + (uint64_t)gi * l->rank * l->out * sizeof(float),
-                l->rank, l->out, g->loop_t, rows) &&
-            ds4_gpu_dsv41_quantize(g->loop_d, l->out, rows, DS4_V41_BF16) &&
-            ds4_gpu_dsv41_quantize(y, l->out, rows, DS4_V41_BF16) &&
-            ds4_gpu_add_tensor(y, y, g->loop_d, rows * l->out) &&
-            ds4_gpu_dsv41_quantize(y, l->out, rows, DS4_V41_BF16);
-        if (y && y != out) ds4_gpu_tensor_free(y);
-    }
-    return ok;
+    return ds4_gpu_tensor_copy(g->loop_x, 0, in, 0, (uint64_t)rows * l->dev_in * sizeof(float)) &&
+        ds4_gpu_dsv41_quantize(g->loop_x, l->dev_in, rows, DS4_V41_BF16) &&
+        ds41_loop_matvec(g->loop_t, loop, l->a_off, l->dev_in, l->dev_rank, g->loop_x, rows) &&
+        ds41_loop_matvec(g->loop_d, loop, l->b_off, l->dev_rank, l->dev_out, g->loop_t, rows) &&
+        ds4_gpu_dsv41_quantize(g->loop_d, l->dev_out, rows, DS4_V41_BF16) &&
+        ds4_gpu_dsv41_quantize(out, l->dev_out, rows, DS4_V41_BF16) &&
+        ds4_gpu_add_tensor(out, out, g->loop_d, rows * l->dev_out) &&
+        ds4_gpu_dsv41_quantize(out, l->dev_out, rows, DS4_V41_BF16);
 }
 
 static bool ds41_loop_lora(ds41_gpu_graph *g, ds4_loop_site site,
@@ -74242,6 +74249,11 @@ static bool ds41_graph_attach_loop(ds41_gpu_graph *g, const ds4_engine *e) {
     for (uint32_t p = 1; ok && p < e->loop_passes; p++)
         for (uint32_t il = loop->core_start; ok && il < loop->core_end; il++)
             ok = (g->loop_window[p - 1u][il] = ds4_gpu_tensor_alloc(128u * 512u * sizeof(float))) != NULL;
+    /* DSpark verification saves the rows a rejected block overwrote in every
+     * repeated pass's windows, as it does for the stock windows. */
+    if (ok && g->dspark)
+        ok = (g->dspark->old_loop_raw = ds4_gpu_tensor_alloc((uint64_t)(DS4_LOOP_MAX_PASSES - 1u) * 40u *
+                  DS41_VERIFY_ROWS * DS4_N_HEAD_DIM * sizeof(float))) != NULL;
     if (!ok) fprintf(stderr, "ds4: failed to allocate the loop adapter's session state\n");
     return ok;
 }

@@ -202,23 +202,37 @@ static void test_sites(const ds4_loop *loop) {
     if (coda) check_lora(loop, coda, &w2);
 }
 
-/* The device pack holds A^T [rank][in] and B^T [out][rank] per group. */
+/* The device pack holds block-diagonal A^T [groups*rank][groups*in] and
+ * B^T [groups*out][groups*rank]: one product computes every group. */
 static void test_pack(ds4_loop *loop) {
     CHECK(ds4_loop_pack(loop) == 0);
-    CHECK(loop->pack != NULL && loop->pack_bytes > 0 && loop->max_rank == 2);
+    CHECK(loop->pack != NULL && loop->pack_bytes > 0 && loop->max_rank == 4);
     const ds4_loop_lora *l = ds4_loop_lora_for(loop, CORE0, 1, 2, DS4_LOOP_WO_A);
     if (!loop->pack || !l) return;
     CHECK(l->a_off % 256 == 0 && l->b_off % 256 == 0);
-    for (uint32_t g = 0; g < l->groups; g++) {
-        const float *at = (const float *)((const char *)loop->pack + l->a_off) + g * l->in * l->rank;
-        const float *bt = (const float *)((const char *)loop->pack + l->b_off) + g * l->rank * l->out;
-        for (uint32_t i = 0; i < l->in; i++)
-            for (uint32_t k = 0; k < l->rank; k++)
-                CHECK(at[k * l->in + i] == wo_a.a[(g * l->in + i) * l->rank + k]);
-        for (uint32_t k = 0; k < l->rank; k++)
-            for (uint32_t o = 0; o < l->out; o++)
-                CHECK(bt[o * l->rank + k] == wo_a.b[(g * l->rank + k) * l->out + o]);
-    }
+    CHECK(l->dev_in == 12 && l->dev_rank == 4 && l->dev_out == 10);
+    const float *at = (const float *)((const char *)loop->pack + l->a_off);
+    const float *bt = (const float *)((const char *)loop->pack + l->b_off);
+    for (uint32_t r = 0; r < l->dev_rank; r++)
+        for (uint32_t c = 0; c < l->dev_in; c++) {
+            const uint32_t g = r / l->rank, k = r % l->rank;
+            const float want = c / l->in == g ? wo_a.a[(g * l->in + c % l->in) * l->rank + k] : 0.0f;
+            CHECK(at[r * l->dev_in + c] == want);
+        }
+    for (uint32_t r = 0; r < l->dev_out; r++)
+        for (uint32_t c = 0; c < l->dev_rank; c++) {
+            const uint32_t g = r / l->out, o = r % l->out;
+            const float want = c / l->rank == g ? wo_a.b[(g * l->rank + c % l->rank) * l->out + o] : 0.0f;
+            CHECK(bt[r * l->dev_rank + c] == want);
+        }
+    /* The packed product equals the grouped host product. */
+    float x[12], t[4] = {0}, y[10] = {0}, ref[10];
+    fill(x, 12, 2.0f);
+    for (uint32_t r = 0; r < 4; r++) for (uint32_t c = 0; c < 12; c++) t[r] += at[r * 12 + c] * x[c];
+    for (uint32_t r = 0; r < 10; r++) for (uint32_t c = 0; c < 4; c++) y[r] += bt[r * 4 + c] * t[c];
+    memset(ref, 0, sizeof(ref));
+    ds4_loop_lora_add(loop, l, x, ref);   /* ref = bf16(0 + bf16(delta)) */
+    for (uint32_t r = 0; r < 10; r++) CHECK(close_bf16(ref[r], y[r]));
 }
 
 static void test_bad_files(const char *dir) {
