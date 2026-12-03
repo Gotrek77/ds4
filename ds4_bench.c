@@ -74,6 +74,9 @@ typedef struct {
     bool dspark;
     bool dspark_confidence_threshold_set;
     float dspark_confidence_threshold;
+    const char *loop_path;
+    int loop_passes;
+    float loop_cd_omega;
 } bench_config;
 
 static double bench_now_sec(void) {
@@ -271,6 +274,17 @@ static bench_config parse_options(int argc, char **argv) {
             c.model_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--mtp-model")) {
             c.mtp_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--loop")) {
+            c.loop_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--loop-passes")) {
+            c.loop_passes = parse_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--loop-cd")) {
+            const double v = parse_double_arg(need_arg(&i, argc, argv, arg), arg);
+            if (v < 0.0 || v > 4.0) {
+                fprintf(stderr, "ds4-bench: --loop-cd must be between 0 and 4\n");
+                exit(2);
+            }
+            c.loop_cd_omega = (float)v;
         } else if (!strcmp(arg, "--dspark")) {
             c.dspark = true;
         } else if (!strcmp(arg, "--dspark-confidence")) {
@@ -666,6 +680,9 @@ int main(int argc, char **argv) {
         .dspark = cfg.dspark,
         .dspark_confidence_threshold = cfg.dspark_confidence_threshold,
         .dspark_confidence_threshold_set = cfg.dspark_confidence_threshold_set,
+        .loop_path = cfg.loop_path,
+        .loop_passes = cfg.loop_passes,
+        .loop_cd_omega = cfg.loop_cd_omega,
         .cuda_tensor_parallel = cfg.cuda_tensor_parallel,
         .ngrams_in_ram = cfg.ngrams_in_ram,
         .ssd_streaming = cfg.ssd_streaming,
