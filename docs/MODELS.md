@@ -112,6 +112,9 @@ with the next layer's reads; CUDA stages experts into its bounded device cache.
 Short appends keep using the expert cache.
 Resident and TP inference also batch continued prefills automatically.
 
+A recurrent-depth [loop adapter](LOOP.md) can repeat the middle layers of
+each token without changing the model's weights.
+
 For concurrent serving, see [session batching](SERVER.md#multiple-sessions).
 Each slot needs its own context memory; start with `--ctx 4096` before
 increasing both context and slot count. CUDA Q2 SSD mode batches up to eight

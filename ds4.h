@@ -132,6 +132,11 @@ typedef struct {
     const char *model_path;
     const char *mtp_path;
     const char *vision_path;
+    /* DeepSeek V4.1 recurrent-depth adapter (ds4_loop.h), run with
+     * loop_passes passes of its block; loop_cd_omega > 0 enables LoopCD. */
+    const char *loop_path;
+    int loop_passes;
+    float loop_cd_omega;
     ds4_backend backend;
     int n_threads;
     int context_size;
