@@ -1483,7 +1483,7 @@ tests/test_lookup: tests/test_lookup.c ds4_lookup.h
 	$(CC) $(CFLAGS) -I. -o $@ tests/test_lookup.c
 
 tests/test_loop: tests/test_loop.c ds4_loop.c ds4_loop.h
-	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -I. -o $@ tests/test_loop.c ds4_loop.c -lm
+	$(CC) $(CFLAGS) -I. -o $@ tests/test_loop.c ds4_loop.c -lm
 
 .PHONY: test-frontends
 test-frontends: ds4_test ds4_agent_test test-web-recovery
