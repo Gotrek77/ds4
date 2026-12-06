@@ -63,12 +63,19 @@ The same options work with `ds4-server`, `ds4-agent`, `ds4-bench` and `ds4-eval`
 - **Each extra pass costs about 30% more layer work per token.** It adds 12
   layer passes to the stock 40. With SSD streaming it can also add expert
   reads, because the repeated pass may route to other experts.
-- **Prefill runs a few rows at a time.** A repeated pass attends to the
-  rows that the same pass wrote for every earlier token. Layer-major prefill
-  does not write them, so a looped session prefills eight rows per step on
-  backends with row batches (CUDA with SSD streaming, as on DGX Spark) and one
-  token per step elsewhere. `DS4_LOOP_TOKEN_PREFILL=1` forces one token per
-  step for comparison.
+- **The block prefills a few rows at a time.** A repeated pass attends to
+  the rows that the same pass wrote for every earlier token. Layer-major
+  prefill does not write them, so the decoder layers (the block's passes
+  included) run eight rows per step on backends with row batches (CUDA with
+  SSD streaming, as on DGX Spark) and one token per step elsewhere. On CUDA
+  with one GPU, a prompt of 256 rows or more first runs the encoder layers
+  before the block (0..19 with V4.1) layer-major, as the stock model does,
+  in chunks of up to 2048 rows. As in the stock decoder suffix, the decoder
+  layers then run only on the prompt's last 128 + 127 × (decoder layer
+  evaluations) rows: 4573 with two passes of a 12-layer block.
+  `DS4_LOOP_ROW_PREFILL=1` runs every layer in row batches,
+  `DS4_LOOP_NO_DECODER_SUFFIX=1` runs the decoder on every row, and
+  `DS4_LOOP_TOKEN_PREFILL=1` forces one token per step.
 - **Saved sessions are tagged with the loop configuration.** A saved
   session or disk KV entry also holds the repeated passes' raw windows, and
   its header carries a tag computed from the adapter file, the pass count
@@ -105,8 +112,14 @@ measured.
 V4.1 Flash IQ2_XXS, CUDA, `--ssd-streaming`, greedy, R5-A step 300, two
 passes.
 
-- **Same output on every path.** Eight-row prefill and one token per step
-  give the same text. So do DSpark on and off. `--decode-consistency`
+- **Same output across row paths.** Eight-row prefill and one token per step
+  give the same logits. The decoder suffix gives the same logits and text as
+  the decoder on every row. The layer-major encoder sums in another order:
+  against row prefill, its logits differ by at most 2.2 (KL ≤ 0.21 on four
+  prompts of 0.5k to 6.4k tokens), the same order as the stock model's own
+  layer-major against one-token prefill (up to 2.5, KL up to 0.045 on two
+  prompts). DSpark on and off
+  give the same text. `--decode-consistency`
   reports `max_abs=0`. In `ds4-server` with two batched sessions,
   concurrent answers equal the sequential ones.
 - **Speed** (`ds4-bench`, context 2k to 8k, 128 generated tokens):
@@ -114,12 +127,23 @@ passes.
   | | prefill t/s | generation t/s |
   |---|---|---|
   | stock | 62–75 | 8.96–9.72 |
-  | loop | 12.8–14.2 | 8.12–8.63 |
+  | loop, all rows in row batches | 12.8–14.2 | 8.12–8.63 |
   | stock + DSpark | | 8.17–8.57 |
   | loop + DSpark | | 7.67–8.08 |
 
-  Prefill is about five times slower, because it runs eight rows per step
-  instead of layer-major. Generation is 7–11% slower.
+  With the layer-major encoder, `ds4-bench --loop` prefills 18.0 t/s at
+  context 2k and 19.2 t/s at 4k. The first 16 generated tokens run at 5.7
+  instead of 8.6 t/s: a layer sweep does not leave the encoder experts of
+  the last tokens in the SSD cache. The cache warms as decoding goes on, and
+  the loss is about 1–2 s per request in all. Wall time of one
+  `ds4 --loop --dump-logits` run:
+
+  | prompt tokens | all rows in row batches | layer-major encoder, decoder suffix |
+  |---|---|---|
+  | 6.4k | 471 s | 247 s |
+  | 12.8k | — | 267 s (decoder on every row: 681 s) |
+
+  Generation is 7–11% slower than stock.
 - **Quality** (`ds4-eval --suite hard-smoke`, 12 cases):
 
   | | passed | tokens generated | time |
