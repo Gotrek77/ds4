@@ -44717,17 +44717,23 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
 #define DS41_LOOP_SWEEP_LAYER 20u
 /* Below this many rows one encoder sweep's SSD reads cost more than rows. */
 #define DS41_LOOP_SWEEP_MIN_ROWS 256u
+/* The prompt's last rows take the row batches from the embedding: a sweep
+ * streams experts past the cache, and decode would start with cold encoder
+ * layers. */
+#define DS41_LOOP_SWEEP_TAIL 64u
 
 static uint32_t ds41_loop_sweep_count(const ds41_gpu_graph *g, const ds4_weights *w,
                                       uint32_t remaining) {
     if (!g->loop || g->loop->core_start < DS41_LOOP_SWEEP_LAYER || !g->carry_cap ||
-        remaining < DS41_LOOP_SWEEP_MIN_ROWS || g->tp_world != 1 || g->imatrix ||
+        remaining < DS41_LOOP_SWEEP_MIN_ROWS + DS41_LOOP_SWEEP_TAIL ||
+        g->tp_world != 1 || g->imatrix ||
         !ds41_tp_batch_enabled(g) ||
         getenv("DS4_LOOP_TOKEN_PREFILL") || getenv("DS4_LOOP_ROW_PREFILL") ||
         !ds41_cuda_row_batch_supported(g, w)) return 0;
     /* one narrow chunk: the sweep keeps its rows in the carry */
     uint32_t cap = g->prefill_cap < 2048u ? g->prefill_cap : 2048u;
     if (cap > g->carry_cap) cap = g->carry_cap;
+    remaining -= DS41_LOOP_SWEEP_TAIL;
     return remaining < cap ? remaining : cap;
 }
 
