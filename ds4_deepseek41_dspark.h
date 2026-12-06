@@ -293,15 +293,8 @@ static DS4_MAYBE_UNUSED bool ds41_dspark_forward(ds41_dspark *d, const ds4_model
     ds41_prefill_row *b = &d->batch;
     const bool local_experts = target_graph && target_graph->tp_world == 2;
     if (local_experts) ds4_gpu_tp_suspend_expert_sharding(1);
-    static int prof = -1;   /* experiment: DS4_DSPARK_V41_PROFILE=1 times the proposal phases */
-    if (prof < 0) prof = getenv("DS4_DSPARK_V41_PROFILE") != NULL;
-    double pt[6] = {0};
-#define DS41_PROF(i) do { if (prof) { if (ds4_gpu_commands_active()) { ds4_gpu_end_commands(); ds4_gpu_begin_commands(); } \
-        (void)ds4_gpu_synchronize(); pt[i] = now_sec(); } } while (0)
-    DS41_PROF(0);
     bool ok = ds4_gpu_begin_commands() && ds41_dspark_seed(d, draft, pos);
     if (!ok) fprintf(stderr, "ds4: V4.1 DSpark seed failed\n");
-    DS41_PROF(1);
     const float pre[DS41_DRAFT_ROWS][4] = {{1, 0, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}};
     if (ok) ok = ds4_gpu_tensor_write(b->pre, 0, pre, sizeof(pre));
     for (uint32_t row = 0; ok && row < DS41_DRAFT_ROWS; row++) {
@@ -315,7 +308,6 @@ static DS4_MAYBE_UNUSED bool ds41_dspark_forward(ds41_dspark *d, const ds4_model
     for (uint32_t stage = 0; ok && stage < 3; stage++) {
         ok = ds41_dspark_stage(d, draft, stage, pos);
         if (!ok) fprintf(stderr, "ds4: V4.1 DSpark stage %u failed\n", stage);
-        DS41_PROF(2 + stage);
     }
     if (ok) ok = ds4_gpu_hc_weighted_sum_split_tensor(b->x, b->residual,
         b->ffn_split, DS4_N_EMBD, DS4_N_HC) &&
@@ -325,13 +317,6 @@ static DS4_MAYBE_UNUSED bool ds41_dspark_forward(ds41_dspark *d, const ds4_model
         ds41_output_projection(target_graph, d->logits, target, tw, b->norm, DS41_DRAFT_ROWS) :
         ds41_matmul_batch(d->logits, target, tw->output, b->norm, DS41_DRAFT_ROWS, false);
     if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
-    if (prof) {
-        (void)ds4_gpu_synchronize(); const double t = now_sec();
-        fprintf(stderr, "ds4: V4.1 DSpark propose pos=%u seed %.1f stage0 %.1f stage1 %.1f stage2 %.1f head %.1f ms\n",
-                pos, (pt[1] - pt[0]) * 1e3, (pt[2] - pt[1]) * 1e3, (pt[3] - pt[2]) * 1e3,
-                (pt[4] - pt[3]) * 1e3, (t - pt[4]) * 1e3);
-    }
-#undef DS41_PROF
     if (local_experts) ds4_gpu_tp_suspend_expert_sharding(0);
     if (!ok) d->kv_valid = false;
     return ok;
