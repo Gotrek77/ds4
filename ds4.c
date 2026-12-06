@@ -76044,6 +76044,23 @@ static int ds4_engine_open_internal(ds4_engine **out,
             *out = NULL;
             return 1;
         }
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        /* Mapping the support model made it the CUDA base map.  SSD streaming
+         * installs target spans at the first prefill, and changing the base
+         * then drops every cached range, the startup caches below included:
+         * the first DSpark draft reloaded the drafter (~25 s on GB10).
+         * Make the target the base again before filling those caches. */
+        if (support_model_runtime_ready && !support_uses_secondary_rocm_cache &&
+            e->ssd_streaming && !ds4_gpu_set_model_map(e->model.map, e->model.size)) {
+            fprintf(stderr, "ds4: %s failed to restore the target model map\n",
+                    ds4_backend_name(e->backend));
+            free(load_offsets);
+            free(load_sizes);
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+#endif
         if (!ds4_engine_preload_pro_q4_expert_tables(e,
                                                      load_slice,
                                                      load_layer_start,
