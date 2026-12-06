@@ -3979,10 +3979,6 @@ extern "C" int ds4_gpu_synchronize(void) { return cuda_ok(cudaDeviceSynchronize(
 extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size) {
     if (!model_map || model_size == 0) return 0;
     if (g_model_host_base == model_map && g_model_registered_size == model_size) return 1;
-    if (getenv("DS4_CUDA_MAP_SWAP_LOG"))   /* experiment: who drops every cached range */
-        fprintf(stderr, "ds4: CUDA model map swap %p (%.2f GiB) -> %p (%.2f GiB), releasing %zu ranges\n",
-                g_model_host_base, (double)g_model_registered_size / 1073741824.0, model_map,
-                (double)model_size / 1073741824.0, g_model_ranges.size());
     cuda_stream_selected_cache_release();
     cuda_model_range_release_all();
     cuda_q8_f16_cache_release_all();
@@ -4160,10 +4156,6 @@ static int cuda_register_model_map(const void *model_map, uint64_t model_size,
     if (!model_map || model_size == 0) return 0;
     if (g_model_host_base == model_map && g_model_registered_size == model_size) return 1;
 
-    if (getenv("DS4_CUDA_MAP_SWAP_LOG"))   /* experiment: who drops every cached range */
-        fprintf(stderr, "ds4: CUDA model map swap %p (%.2f GiB) -> %p (%.2f GiB), releasing %zu ranges\n",
-                g_model_host_base, (double)g_model_registered_size / 1073741824.0, model_map,
-                (double)model_size / 1073741824.0, g_model_ranges.size());
     cuda_stream_selected_cache_release();
     cuda_model_range_release_all();
     cuda_q8_f16_cache_release_all();
