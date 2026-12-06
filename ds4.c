@@ -45013,6 +45013,11 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
 #define DS41_LOOP_SWEEP_LAYER 20u
 /* Below this many rows one encoder sweep's SSD reads cost more than rows. */
 #define DS41_LOOP_SWEEP_MIN_ROWS 256u
+/* A decoder layer reads the raw rows of the 127 tokens before each row. */
+#define DS41_LOOP_WINDOW_PAST 127u
+/* Rows whose every decoder evaluation must be exact: the logits row, the
+ * raw window decode starts from, and the rows a DSpark draft captures. */
+#define DS41_LOOP_FINAL_ROWS 128u
 
 static uint32_t ds41_loop_sweep_count(const ds41_gpu_graph *g, const ds4_weights *w,
                                       uint32_t remaining) {
@@ -45027,26 +45032,63 @@ static uint32_t ds41_loop_sweep_count(const ds41_gpu_graph *g, const ds4_weights
     return remaining < cap ? remaining : cap;
 }
 
+/* Rows of a looped prefill chunk whose decoder layers need not run.
+ * Row batches started at row S write no raw rows before S, so a row is exact
+ * at decoder evaluation e only from S + (e + 1) * 127 on.  Running the
+ * decoder on the last FINAL_ROWS + evaluations * 127 rows of the prompt keeps
+ * the logits and every evaluation's raw window exact, as the stock decoder
+ * suffix does. */
+static uint32_t ds41_loop_decoder_skip(const ds41_gpu_graph *g, uint32_t remaining,
+                                       uint32_t count) {
+    static int off = -1;
+    if (off < 0) off = getenv("DS4_LOOP_NO_DECODER_SUFFIX") != NULL;
+    if (off) return 0;
+    const uint32_t evals = DS4_N_LAYER - DS41_LOOP_SWEEP_LAYER +
+        (g->loop_passes - 1u) * (g->loop->core_end - g->loop->core_start);
+    const uint32_t needed = DS41_LOOP_FINAL_ROWS + evals * DS41_LOOP_WINDOW_PAST;
+    if (remaining <= needed) return 0;
+    uint32_t skip = remaining - needed < count ? remaining - needed : count;
+    if (count - skip == 1u) skip--;   /* a batch needs two rows */
+    return skip;
+}
+
 static bool ds41_graph_short_prefill(ds41_gpu_graph *g, const ds4_model *m,
                                     const ds4_weights *w, const int *tokens, uint32_t count);
 
 /* Encoder layers layer-major, then the decoder layers (the looped block's
- * passes included) a few rows at a time from the streams the sweep left. */
+ * passes included) a few rows at a time from the streams the sweep left,
+ * from row skip on (ds41_loop_decoder_skip). */
 static bool ds41_graph_loop_prefill(ds41_gpu_graph *g, const ds4_model *m,
                                     const ds4_weights *w, const int *tokens, uint32_t count,
+                                    uint32_t skip,
                                     ds4_session_progress_fn progress, void *progress_ud,
                                     int total, ds4_session_cancel_fn cancel, void *cancel_ud) {
     const uint32_t start = g->pos;
-    const ds4_engram_history history = g->history;
+    ds4_engram_history history = g->history;
     if (!ds41_graph_prefill_sweep(g, m, w, tokens, count, progress, progress_ud, total,
                                   cancel, cancel_ud, false, false, DS41_LOOP_SWEEP_LAYER)) return false;
+    /* Layer 20 publishes the compressed keys every later decoder row reads:
+     * the skipped rows publish theirs as the stock decoder suffix does. */
+    const bool batch_attention = !getenv("DS4_METAL_DISABLE_V41_BATCH_ATTN");
+    const bool batch_hc = batch_attention && !getenv("DS4_METAL_DISABLE_V41_BATCH_MOE") &&
+        !getenv("DS4_METAL_DISABLE_V41_BATCH_HC");
+    bool ok = !skip || ((!g->streaming ||
+        metal_graph_stream_map_layer_decode(m, w, DS41_LOOP_SWEEP_LAYER)) &&
+        ds41_decoder_prepare(g, m, &w->layer[DS41_LOOP_SWEEP_LAYER], DS41_LOOP_SWEEP_LAYER,
+            start, 0, skip, true, batch_hc, batch_attention, cancel, cancel_ud) &&
+        (!g->streaming || metal_graph_stream_map_decode_static_all(m, w)));   /* as the sweep left it */
+    if (!ok) { g->valid = false; return false; }
+    if (skip == count) return true;   /* the sweep advanced position and history */
     /* the row steps advance position and Engram history token by token */
-    g->pos = start;
+    uint32_t ids[DS4_ENGRAM_LAYERS * DS4_ENGRAM_COLS];
+    for (uint32_t i = 0; ok && i < skip; i++)
+        ok = ds4_engram_hash(&g->engram, &history, &tokens[i], NULL, 1, ids);
+    if (!ok) { g->valid = false; return false; }
+    g->pos = start + skip;
     g->history = history;
     ds41_gpu_graph *graphs[DS4_TP_BATCH_MAX_ROWS];
     for (uint32_t i = 0; i < DS4_TP_BATCH_MAX_ROWS; i++) graphs[i] = g;
-    bool ok = true;
-    for (uint32_t off = 0; ok && off < count;) {
+    for (uint32_t off = skip; ok && off < count;) {
         if (cancel && cancel(cancel_ud)) { ok = false; break; }
         const uint32_t left = count - off;
         /* a batch needs two rows: never leave one behind */
@@ -80183,6 +80225,8 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint_valid = false;
         }
         bool pending_logits = false, interrupted = false, decoder_pending = false;
+        /* a looped prefill skipped decoder rows only the prompt's end makes exact */
+        bool loop_skipped = false;
         ds41_encoder_residency encoder = {0};
         if (!g->loop)
             ds41_encoder_acquire(g, &e->model, &e->weights,
@@ -80214,9 +80258,11 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             /* Never add an encoder sweep just to defer the decoder. A short
              * remainder finishes the pending decoder here, then runs normally. */
             const bool layer_major = count > 1u;
+            const uint32_t loop_skip = loop_sweep ? ds41_loop_decoder_skip(g, remaining, count) : 0u;
+            loop_skipped |= loop_skip > 0u;
             const bool ok = loop_sweep ?
                 ds41_graph_loop_prefill(g, &e->model, &e->weights, prompt->v + i, count,
-                    s->progress, s->progress_ud, prompt->len, s->cancel, s->cancel_ud) :
+                    loop_skip, s->progress, s->progress_ud, prompt->len, s->cancel, s->cancel_ud) :
                 short_count ?
                 ds41_graph_short_prefill(g, &e->model, &e->weights, prompt->v + i, count) :
                 layer_major ?
@@ -80247,7 +80293,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                 s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }
         ds41_encoder_release(g, &e->model, &encoder);
-        if (decoder_pending) {
+        if (decoder_pending || (loop_skipped && interrupted)) {
             s->checkpoint_valid = false;
             g->valid = false;
             snprintf(err, errlen, "interrupted");
