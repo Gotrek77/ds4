@@ -111,6 +111,21 @@ static volatile sig_atomic_t cli_dist_notice_printed;
 static const char cli_dist_drain_msg[] =
     "\nds4: stopping after the distributed cluster finishes the current token/chunk...\n";
 
+/* Creates a session, then copies the DSpark drafter to the accelerator once,
+ * as ds4-server does after its sessions.  Without the preload the first
+ * layer-major prefill registers the target map again, which drops every
+ * cached model range, and the first draft reloads the drafter (~25 s on GB10). */
+static int cli_session_create(ds4_session **out, ds4_engine *engine, int ctx_size) {
+    static bool drafter_ready = false;
+    const int rc = ds4_session_create(out, engine, ctx_size);
+    if (rc == 0 && !drafter_ready) {
+        drafter_ready = true;
+        if (!ds4_engine_prepare_drafter(engine))
+            fprintf(stderr, "ds4: DSpark drafter preload failed; the first draft will load it\n");
+    }
+    return rc;
+}
+
 static void cli_sigint_handler(int sig) {
     (void)sig;
     cli_interrupted = 1;
@@ -538,7 +553,7 @@ static void cli_apply_model_sampling_defaults(
 
 static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
     ds4_session *session = NULL;
-    if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
+    if (cli_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "ds4: sampled CLI generation requires a session backend\n");
         return 1;
     }
@@ -753,7 +768,7 @@ static void json_write_token(FILE *fp, ds4_engine *engine, int token) {
 
 static int run_logits_dump(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
     ds4_session *session = NULL;
-    if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
+    if (cli_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "ds4: --dump-logits requires a graph session backend\n");
         return 1;
     }
@@ -841,7 +856,7 @@ static int run_logits_dump(ds4_engine *engine, const cli_config *cfg, const ds4_
 
 static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
     ds4_session *session = NULL;
-    if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
+    if (cli_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "ds4: --dump-logprobs requires a graph session backend\n");
         return 1;
     }
@@ -972,7 +987,7 @@ static int run_decode_consistency(ds4_engine *engine, const cli_config *cfg,
 
     ds4_session *live = NULL;
     char err[160];
-    if (ds4_session_create(&live, engine, cfg->gen.ctx_size) != 0) {
+    if (cli_session_create(&live, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "ds4: --decode-consistency requires a graph session backend\n");
         ds4_tokens_free(&prefix);
         free(live_logits);
@@ -1035,7 +1050,7 @@ static int run_decode_consistency(ds4_engine *engine, const cli_config *cfg,
     live = NULL;
 
     ds4_session *fresh = NULL;
-    if (ds4_session_create(&fresh, engine, cfg->gen.ctx_size) != 0) {
+    if (cli_session_create(&fresh, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "ds4: failed to create fresh diagnostic session\n");
         ds4_tokens_free(&prefix);
         free(live_logits);
@@ -1124,7 +1139,7 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
     }
 
     ds4_session *session = NULL;
-    if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
+    if (cli_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "ds4: --perplexity-file requires a graph session backend\n");
         ds4_tokens_free(&tokens);
         return 1;
@@ -1432,7 +1447,7 @@ static bool repl_chat_apply_think_prefix(ds4_engine *engine,
 
 static int repl_chat_create_session(ds4_engine *engine, repl_chat *chat, int ctx_size) {
     ds4_session *session = NULL;
-    if (ds4_session_create(&session, engine, ctx_size) != 0) {
+    if (cli_session_create(&session, engine, ctx_size) != 0) {
         fprintf(stderr, "ds4: interactive chat KV cache requires a session backend\n");
         return 1;
     }

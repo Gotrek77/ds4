@@ -775,6 +775,9 @@ int main(int argc, char **argv) {
         close_engine(engine, tp_leader);
         return 1;
     }
+    /* as ds4-server: a layer-major prefill would otherwise drop the drafter */
+    if (!ds4_engine_prepare_drafter(engine))
+        fprintf(stderr, "ds4-bench: DSpark drafter preload failed; the first draft will load it\n");
     if (cfg.dist.role == DS4_DISTRIBUTED_COORDINATOR &&
         wait_distributed_route(session) != 0)
     {
