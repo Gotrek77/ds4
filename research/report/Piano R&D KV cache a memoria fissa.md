@@ -1,282 +1,292 @@
 # Piano R&D — KV cache a memoria fissa per DwarfStar 4
 
-Data: 2026-12-14 · Stato: bozza da approvare · Esecuzione: dal PC di Patane con Claude CLI
+Data: 2026-12-14 · Revisione 2 · Stato: bozza da approvare · Esecuzione: dal PC di Patane con Claude CLI, prove sul GX10
 
 Documenti di base (stessa cartella):
-- `research/report/KV cache a memoria fissa.md` — report di sintesi della deep research
-- `research/report/notes/*.md` — sette note di dettaglio con le fonti
+- `research/report/KV cache a memoria fissa.md`: report di sintesi della deep research.
+- `research/report/notes/*.md`: sette note di dettaglio con le fonti.
+
+Revisione 2: integra la review critica del 2026-12-14 (Fable 5.2, verificata sul codice) e la lettura diretta del paper SGF (arXiv 2612.17084v1). Copie complete in `LOG_Sviluppo/2026-12-14-review-piano-fixedkv.md` e `LOG_Sviluppo/2026-12-14-sgf-paper-vs-piano.md`, nella cartella di lavoro di Patane fuori dal repository.
+
+Cosa cambia rispetto alla revisione 1:
+- si misura il problema prima di risolverlo;
+- i guadagni esatti vengono prima di quelli con perdita;
+- il livello NVMe esatto diventa il candidato principale e l'eviction con perdita l'ultima risorsa;
+- merge (L4/I7) e teoria T1 escono dal piano;
+- modelli e gate corrispondono a quello che c'è davvero sul GX10;
+- l'elenco degli elementi SGF da non implementare è rifatto sul testo del paper.
+
+Legenda: **[V]** verificato nel codice locale · **[I]** inferenza o aritmetica · **[D]** dai documenti, non ricontrollato.
 
 ---
 
 ## 1. Obiettivo e punto di partenza
 
-**Obiettivo.** Una KV cache che occupi in RAM/GPU una quantità fissa e piccola, qualunque sia la lunghezza del contesto, e che permetta a DwarfStar 4 (ds4) di lavorare su contesti di milioni di token mantenendo l'accuratezza delle risposte e la velocità ai limiti dell'hardware. Senza usare il metodo SGF (arXiv 2612.17084, patent pending).
+**Obiettivo.** Contesti lunghi usabili su DwarfStar 4 (ds4) senza perdere accuratezza e con velocità ai limiti dell'hardware. La KV cache deve occupare in RAM/GPU una quantità piccola e prevedibile. Il disco può crescere. Senza usare il metodo SGF (arXiv 2612.17084, patent pending).
 
-**Cosa dice la ricerca, in quattro punti che determinano il piano.**
+**Cosa dicono la ricerca e il codice.**
 
-1. **Nessun metodo training-free pubblicato raggiunge l'obiettivo.** I metodi a budget fisso reggono solo il retrieval di un singolo ago (InfiniPot: pot 4K, stream fino a 512K). Quelli che reggono a 1M–4M tengono tutta la KV esatta da qualche parte. Oltre il 99,9% di compressione non c'è alcun risultato positivo senza training.
-2. **I modelli di ds4 non hanno una KV densa classica.** La cache è già compressa e sparsa per architettura (6–35 KB per token), con un indexer appreso che legge al più 512–2.048 righe di storia per layer. Le tecniche pensate per l'attenzione standard (AsymKV, kvpress, ecc.) non si applicano così come sono.
-3. **Su uno Spark la KV della singola sessione non è il collo di bottiglia entro 1M token** (DeepSeek V4 Flash: circa 13,8 GB a 1M). Il valore di una KV fissa sta altrove:
-   - andare oltre il range posizionale addestrato (1M);
-   - reggere più sessioni in parallelo (`--batched-session N` prealloca N stati a contesto pieno);
-   - usare i modelli con KV più pesante (Qwen: 29–34 KB/token; GLM 5.2: 95 KB/token);
-   - girare su macchine più piccole.
-4. **Una KV lossy non entrerà in ds4 upstream.** Le regole di `AGENT.md` vietano varianti semantiche dietro flag e drift di KV/logit. Si lavora su un fork; le sole riduzioni lossless di formato sono proponibili upstream.
+1. **Nessun metodo pubblicato che non richiede training regge a memoria fissa oltre il retrieval di un singolo ago.** I metodi che reggono a 1M–4M tengono tutta la KV esatta da qualche parte. SGF dichiara il contrario su un modello da 2B, ma con numeri autodichiarati, senza ablation e con un prefill 25–35 volte più lento della KV piena.
+2. **I modelli di ds4 non hanno una KV densa classica.** La cache è già compressa e sparsa per architettura, con un indexer appreso. Su V4.1 l'attention legge al massimo 512 righe di storia per layer, su Qwen4 al massimo 2.048 **[V]** (`ds4.c:671`, `868`).
+3. **L'indexer però fa lo score di tutte le chiavi a ogni token** **[V]** (`ds4_deepseek41_cuda.cuh:601-695`, `ds4_qwen4_cuda.cuh:95-108`). Il decode cresce linearmente col contesto e il prefill quadraticamente. Le chiavi d'indice sono un pavimento di RAM: finché una riga può essere selezionata, la sua chiave deve stare in memoria.
+4. **Sulla macchina reale la KV non è il vincolo entro il contesto addestrato:**
 
-**La soluzione "naive" proposta: una gerarchia, non una compressione.** "Memoria fissa" si intende per RAM e GPU; il disco può crescere.
+| | V4.1 Flash (`--ssd-streaming`) | Qwen4-35B-A3B Q4 |
+|---|---|---|
+| KV per token oggi | 6.400 B **[V]**, più circa 400 B di scratch che scala col contesto **[I]** | 28.880 B **[V]** |
+| KV a 1M oggi | 6,4 GB | 28,9 GB |
+| KV a 1M dopo interventi esatti **[I]** | circa 0,9 GB (packing FP4) | circa 23 GB (senza `ik_cache`) |
+| Contesto massimo | 1.048.576, **cablato** in sei punti **[V]** (`ds4.c:41556`, `66132`, `67801`, `74926`, `77477`, `89633`) | nativo 1.048.576; oltre solo YaRN, che costa qualità **[V]** |
+| Prefill di 1M token **[I]** | 3,7–4,5 ore (62–75 t/s) | 8 minuti nominali; stimati 20–30 minuti con il termine dell'indexer, da misurare |
+| Cosa limita davvero | tempo di prefill, tetto a 1M | range posizionale e scansione dell'indexer; la RAM solo oltre circa 2M |
 
-| Livello | Cosa contiene | Dove | Crescita |
-|---|---|---|---|
-| L0 | Formato compatto delle righe KV (F16/FP8 al posto di F32 su CUDA) | GPU | lineare, ma 2–4x più piccola |
-| L1 | KV viva a budget assoluto: set protetto + righe scelte da una policy di eviction a blocchi | GPU | **fissa** |
-| L2 | Log testuale completo della sessione (inclusi output dei tool) con indice lessicale; rientra come testo | disco | lineare, circa 4 MB per 1M token |
-| L3 (condizionale) | Righe KV esatte evicted, rilette da NVMe quando l'indexer le seleziona | disco | lineare |
-| L4 (condizionale) | Merge locale di righe adiacenti con bias `log(count)` | GPU | fissa |
+5. **Una KV con perdita non entrerà in ds4 upstream**: `AGENT.md` vieta varianti semantiche dietro flag e drift di KV o logit. Gli interventi esatti (packing, allocazione a crescita, livello NVMe esatto) sono invece proponibili upstream.
 
-L3 e L4 si aprono solo se le misure lo giustificano (§6, gate G3 e G4).
+**La soluzione: una gerarchia esatta prima, con perdita solo se serve.**
+
+| Livello | Cosa contiene | Dove | Crescita | Esatto |
+|---|---|---|---|---|
+| L0 | Formato compatto: codici FP4 impacchettati con le scale su V4.1; `ik_cache` di Qwen4 sostituita da un ring | GPU | lineare, circa 7x più piccola su V4.1 | sì |
+| L0b | Allocazione KV a crescita, a blocchi su richiesta, con pool condiviso fra sessioni | GPU | proporzionale all'uso reale | sì |
+| L3 | Righe KV esatte su NVMe; chiavi d'indice in RAM; la KV viva è una **cache** calda guidata dalle selezioni dell'indexer | disco + GPU | RAM fissa più il pavimento delle chiavi | sì |
+| L2 | Log testuale completo della sessione, inclusi output dei tool, con indice lessicale; rientra come testo, lato server o proxy per Hermes | disco | circa 4 MB per 1M token | sì (testo) |
+| L1 (condizionale) | Eviction a blocchi con perdita, fra un chunk di prefill e l'altro, con set protetto | GPU | fissa | no |
+
+L1 si apre solo se L3 fallisce per I/O e solo per Qwen4 oltre 2M token (gate GD). Il merge di righe (ex L4) è escluso: vedi §8.
 
 ---
 
-## 2. Decisioni e assunzioni da confermare prima di partire
+## 2. Assunzioni e risposte già note
 
-| # | Assunzione usata nel piano | Se non vale |
+| # | Assunzione | Stato |
 |---|---|---|
-| A1 | È disponibile un GX10/DGX Spark (128 GB) raggiungibile via SSH dal PC, dedicabile ai benchmark per sessioni di ore | Senza hardware GB10 la traccia implementativa non parte; resta eseguibile solo la traccia teorica |
-| A2 | Il lavoro vive nel fork `Gotrek77/ds4` di `antirez/ds4` | Va deciso dove tenere codice ed esperimenti |
-| A3 | Backend target: solo CUDA (`make cuda-spark`). Metal e ROCm fuori perimetro | Ogni backend in più moltiplica i kernel da toccare |
-| A4 | Workload principale: agente di coding a sessione lunga (`ds4-agent` / `ds4-server`) | Cambia la composizione dei benchmark (§5) |
-| A5 | Modelli in ordine: Qwen4-35B-A3B (iterazione veloce), GLM 5.3 Flash (nessuna RoPE), poi DeepSeek V4 Flash | — |
-| A6 | Un consulente brevettuale viene sentito prima di qualunque consegna a clienti | Il lavoro resta ricerca interna |
+| A1 | GX10/DGX Spark (128 GB) via SSH. Serve Hermes in produzione: `ds4-server` Qwen4-35B + MTP, `--ctx 100000`, circa 37 GB | Confermato. Da decidere se si può fermare di notte: cambia il tetto della baseline a KV piena (circa 2M con server acceso, circa 3M spento, su Qwen4) |
+| A2 | Lavoro nel fork `Gotrek77/ds4`; branch di lavoro `fixedkv`, creato da `claude/fixed-kv-research` | Proposto |
+| A3 | Solo CUDA (`make cuda-spark`); Metal e ROCm fuori perimetro | Confermato. Se L0 va upstream, va portato anche su Metal/ROCm |
+| A4 | Workload reale: Hermes via `ds4-server` (API OpenAI), non `ds4-agent` | Confermato |
+| A5 | Modelli: **Qwen4-35B-A3B** per quasi tutto; **V4.1 Flash** solo per il packing FP4 e per misure fino a circa 128K. GLM 5.3 Flash e V4 Flash non sono sulla macchina e non entrano nel piano | Confermato |
+| A6 | Spazio libero sull'NVMe del GX10: 208 GB in `/mnt/data` (14/12) | Misurato. Vincola snapshot, tracce e tier L3 |
+| A7 | Consulente brevettuale prima di qualunque consegna a clienti | Invariato |
 
-**Target numerici proposti.** Sono ipotesi da fissare dopo le baseline della fase F1, non dati.
+**Domande ancora aperte per Patane:** obiettivo principale (contesti più lunghi, più sessioni, o decode più veloce a contesto lungo); finestre notturne sul GX10; L0 come PR upstream o solo nel fork.
+
+**Target numerici.** Sono ipotesi da fissare dopo R0, non dati.
 
 | Metrica | Target |
 |---|---|
-| KV viva per sessione | budget assoluto B, costante da 64K a 4M token di contesto. Valori da esplorare: equivalente di 32K, 64K, 128K token di righe |
-| Accuratezza entro 1M | non inferiore alla KV piena di più di 3 punti (differenza appaiata, limite inferiore dell'intervallo al 95%) |
-| Accuratezza oltre 1M | nessun calo significativo da 1M a 4M, con regola fissata prima dei run |
-| Confronto a pari memoria | migliore di troncamento testa-coda e di summarize-and-compact |
-| Decode | ≥ 95% dei tok/s della KV piena |
-| Prefill | ≥ 85% dei tok/s della KV piena |
-| Multi-turn | nessun degrado dalla prima alla ventesima domanda sullo stesso contesto |
+| Interventi esatti (L0, L0b, L3) | output bit-identico alla KV piena; nessuna regressione di t/s oltre il rumore misurato |
+| Memoria KV V4.1 dopo L0 | entro il 10% del calcolo (circa 0,9 GB a 1M) |
+| L3, decode a cache calda | ≥ 90% dei t/s della KV piena alla stessa lunghezza |
+| L3, prefill a 1M | ≥ 70% dei t/s della KV piena |
+| L1 (solo se aperto) | non inferiore alla KV piena di più di 3 punti (differenza appaiata, limite inferiore dell'intervallo al 95%) |
 
 ---
 
 ## 3. Modelli Claude per tipo di task
 
-| Modello | ID | Ruolo nel piano |
+| Modello | ID | Ruolo |
 |---|---|---|
-| Fable 5.2 | `claude-fable-5-2` | Teoria (derivazioni, bound), decisioni di design, disegno degli esperimenti, analisi degli errori a fine iterazione, debug difficile dei kernel, review ai gate |
-| Opus 5.5 | `claude-opus-5-5` | Implementazione C/CUDA nel fork, code review di ogni modifica ai kernel, statistica dell'harness |
-| Sonnet 5.5 | `claude-sonnet-5-5` | Harness Python, generatori di benchmark, analisi delle tracce, verifica delle fonti primarie, documentazione |
-| Haiku 5.5 | `claude-haiku-5-5` | Lancio degli sweep, parsing di log e CSV, tabelle riassuntive, controlli di licenza e formato |
+| Fable 5.2 | `claude-fable-5-2` | Decisioni di design, disegno degli esperimenti, analisi ai gate, debug difficile dei kernel |
+| Opus 5.5 | `claude-opus-5-5` | Implementazione C/CUDA nel fork, code review dei kernel, statistica |
+| Sonnet 5.5 | `claude-sonnet-5-5` | Harness, simulatore di cache, analisi delle tracce, documentazione |
+| Haiku 5.5 | `claude-haiku-5-5` | Lancio degli sweep, parsing di log e CSV, tabelle |
 
-Regola pratica: il modello più capace decide e verifica, quello intermedio scrive, il più piccolo esegue e riassume. Ogni task in §7 indica il suo modello.
+Niente apparato di subagent dedicati prima di R0: si usa la sessione Claude CLI con il campo `Model:` per task (skill `model-routing`).
 
 ---
 
-## 4. Setup sul PC
-
-### 4.1 Repository
+## 4. Setup
 
 ```
-ds4-fixedkv/                      # fork di antirez/ds4 (MIT), privato
-├── (sorgenti ds4, branch `main` allineato a upstream)
-├── CLAUDE.md                     # regole del progetto (vedi 4.2)
-├── .claude/agents/               # subagent con modello fissato (vedi 4.3)
+ds4 (fork Gotrek77/ds4), branch fixedkv
 ├── research/
-│   ├── report/                   # report, piano e note di dettaglio (notes/)
-│   ├── prior-art/REGISTER.md     # registro: meccanismo → paper, data, commit, licenza
-│   ├── theory/                   # note T1..T4 con derivazioni
-│   └── decisions/                # ADR numerati, uno per decisione di design
-├── harness/                      # Python: generatori, runner, scorer, statistica
-├── experiments/
-│   ├── REGISTRY.md               # indice di tutte le iterazioni
-│   └── NNN-slug/                 # card.md, config, risultati grezzi, analisi
-└── traces/                       # tracce di selezione dell'indexer e sessioni agente
+│   ├── report/                  # report, piano, note
+│   ├── prior-art/REGISTER.md    # meccanismo → paper, data, commit, licenza (solo ciò che si usa)
+│   └── decisions/               # ADR numerati (ADR-000: confine SGF)
+├── harness/                     # Python + piccolo driver C su ds4_session_*
+└── experiments/
+    ├── REGISTRY.md
+    └── NNN-slug/                # card.md scritta prima del run, config, risultati, analisi
 ```
 
-Branch: `main` segue upstream; `fixedkv` è il branch di lavoro; `upstream/*` per le sole patch lossless proponibili ad antirez.
-
-### 4.2 `CLAUDE.md` del nuovo repository (contenuto minimo)
-
-- Obiettivo e target di §2, link a questo piano.
-- **Regole brevettuali:** costruire solo da prior art registrata in `research/prior-art/REGISTER.md`; non leggere né importare reimplementazioni di SGF; non usare il suo vocabolario; non implementare nessuno dei sette elementi elencati in §8.
-- **Regole ds4:** niente C++, test di esattezza verdi con la feature spenta (output bit-identico alla baseline), nessuna modifica ai percorsi esistenti quando il budget non è impostato.
-- **Regole sperimentali:** ogni esperimento ha una card scritta prima del run; i seed di tuning sono separati da quelli di report; nessun numero entra in una decisione senza intervallo di confidenza.
-- Comandi di build, test e benchmark.
-
-### 4.3 Subagent (`.claude/agents/*.md`)
-
-| File | `model` | Compito |
-|---|---|---|
-| `theorist.md` | `fable` | Derivazioni e note in `research/theory/` |
-| `architect.md` | `fable` | ADR, disegno degli esperimenti, analisi di fine iterazione |
-| `kernel-dev.md` | `opus` | Modifiche a `ds4.c`, `ds4_cuda.cu`, `*.cuh` |
-| `reviewer.md` | `opus` | Review indipendente del diff, senza vedere le conclusioni dell'autore |
-| `harness-dev.md` | `sonnet` | Codice in `harness/`, analisi delle tracce |
-| `source-checker.md` | `sonnet` | Lettura dei paper e compilazione del registro di prior art |
-| `runner.md` | `haiku` | Lancio di sweep via SSH, raccolta e riassunto dei risultati |
-
-Se gli alias non vengono accettati nel frontmatter, usare gli ID completi di §3.
-
-### 4.4 Come si lancia un task
-
-```bash
-cd ds4-fixedkv
-claude --model claude-fable-5-2          # sessione interattiva per task di teoria e decisione
-claude --model claude-opus-5-5           # sessione di implementazione
-# dentro la sessione: /model per cambiare, oppure delegare al subagent indicato dal task
-```
-
-Prompt tipo per ogni task: «Esegui il task `<ID>` del piano `research/report/Piano R&D KV cache a memoria fissa.md`. Leggi prima il piano, il CLAUDE.md e i file di input indicati. Fermati al criterio di completamento e scrivi l'esito nel file di output.»
+Regole (da mettere nel `CLAUDE.md` del branch):
+- feature spenta = output bit-identico alla baseline;
+- niente C++;
+- ogni esperimento ha una card scritta prima del run;
+- seed di tuning separati da quelli di report;
+- nessun numero entra in una decisione senza intervallo;
+- nessuno degli elementi di §8.
 
 ---
 
 ## 5. Come si misura
 
-**Tre livelli di misura, dal più economico al più costoso.**
+**Prima l'esattezza e la velocità, poi la statistica.** Per L0, L0b e L3 bastano i test di bit-esattezza esistenti, `ds4-bench` (`kvcache_bytes`, t/s per lunghezza) e le misure di latenza dell'NVMe. La suite statistica serve solo se si apre L1.
 
-1. **Replay offline delle tracce** (secondi). ds4 viene strumentato per registrare, a ogni token, quali righe l'indexer seleziona. Una policy di eviction si valuta in Python senza far girare il modello: quante delle righe che l'indexer avrebbe scelto sarebbero già state eliminate (*selection miss rate*). È la metrica del ciclo interno.
-2. **Proxy contro la KV piena** (minuti). Stessi input, modello con KV piena e con KV limitata: divergenza KL e accordo top-1 sul token successivo, delta di NLL sugli span di risposta, errore relativo dell'output di attention per layer. Servono a scartare le configurazioni cattive, non a scegliere fra quelle vicine.
-3. **Task** (ore). Suite a haystack condiviso: un contesto lungo con molti fatti indipendenti, un prefill, uno snapshot, N domande dallo snapshot. Misura anche il riuso multi-turn della cache.
+1. **Harness sull'API C.** Il server non espone logprob **[V]**: `ds4_server.c` non contiene la stringa `logprob`. Un driver C su `ds4_session_*` dà logprob, KL, accordo top-1 e N domande per prefill. Per i run lunghi serve uno snapshot "solo frontiera", cioè lo stato ricorrente e i contatori, perché le righe prima del punto di fork sono immutabili. Oggi `ds4_session_rewind` su Qwen4 copre solo le posizioni degli snapshot MTP **[V]** (`ds4.c:91198-91226`).
+2. **Contatori di selezione su GPU**, al posto delle tracce complete (16–22 KB per token **[I]**). Per ogni riga: numero di selezioni, ultima posizione, score massimo. Per ogni chunk di prefill: **dimensione dell'unione delle selezioni**. Si scaricano a checkpoint; tracce complete solo campionate. Si raccolgono anche sul traffico Hermes reale.
+3. **Simulatore di cache** sui contatori e sulle tracce campionate: hit rate e letture NVMe per token in funzione del budget di cache calda. È un problema ben posto: misura una cache esatta, quindi non c'è controfattualità.
+4. **Suite a haystack condiviso**, solo per L1: generatore sintetico (task RULER `niah_multikey_2/3`, `vt`, `cwe`, `fwe`, item senza sovrapposizione lessicale) più replay di sessioni Hermes reali. Le configurazioni con perdita non riusano lo snapshot, perché l'eviction avviene durante il prefill: il costo va messo a budget. BABILong, LongBench v2 e LongCodeBench solo per il rapporto finale.
 
-**Composizione della suite di task.**
+**Statistica** (solo per L1): confronto appaiato per item contro la KV piena, bootstrap a cluster sugli haystack (20–30 per fascia), decoding greedy, margine di non inferiorità e regola di arresto nella card.
 
-| Blocco | Cosa misura | Fonte |
-|---|---|---|
-| Retrieval multi-chiave con soli distrattori, variable tracking, aggregazione | I modi di fallimento noti delle cache lossy | Generatore RULER (Apache-2.0), task `niah_multikey_2/3`, `vt`, `cwe`, `fwe` |
-| Aghi senza sovrapposizione lessicale con la domanda | Che il recupero non sia un semplice match di parole | Item originali, metodo NoLiMa (i dati NoLiMa non sono usabili commercialmente) |
-| Contesti fino a 10M token | Scala | BABILong |
-| Documenti e repository reali | Realismo | LongBench v2 (MIT), LongCodeBench |
-| Replay di sessioni agente reali con domande-sonda | Il workload vero | Tracce proprie da `ds4-server --trace` |
-
-**Statistica.** Confronto appaiato per item contro la KV piena; bootstrap a cluster sugli haystack (almeno 20–30 haystack distinti per fascia di lunghezza); decoding greedy; margine di non inferiorità e regola di arresto scritti nella card prima del run; seed di tuning separati da quelli del report finale.
-
-**Baseline obbligatorie a pari memoria:** troncamento testa-coda; summarize-and-compact (quello che `ds4-agent` fa già); sink più finestra recente.
+**Vincoli della macchina.**
+- Con Hermes attivo, i t/s e le latenze NVMe non sono misurabili in modo pulito. L'accuratezza sì.
+- Le misure di velocità vanno fatte in finestre con il server fermo.
+- I processi di test girano con un limite di memoria, perché un OOM abbatterebbe Hermes.
 
 ---
 
-## 6. Fasi, gate e criteri di arresto
+## 6. Fasi e gate
 
 ```
-F0 Fondamenta ──► F1 Harness e baseline ──► G1
-                         │
-        ┌────────────────┴────────────────┐
-   Traccia T (teoria)              Traccia I (implementazione)
-   T1 T2 T3 T4  ◄── alimenta ──►   I0 I1 I2 ──► G2 ──► ciclo ricorsivo (§6.2) ──► G3 ──► I5 I6 I7 ──► G4 ──► I8
+R0 Misura del problema ──► GA
+R1 Esatto e a basso costo (L0, L0b) ──► GB
+R2 Località (contatori + simulatore) ──► GC
+R3 Tier esatto NVMe con cache calda (L3), Qwen4 prima ──► GD
+R4 (condizionale) L1 con perdita oltre 2M; posizioni oltre il range come linea separata
+In parallelo a R3, se R0 lo giustifica: L2 testuale per Hermes; indice a due stadi
 ```
-
-### 6.1 Gate
 
 | Gate | Condizione per proseguire | Se fallisce |
 |---|---|---|
-| G1 | Baseline a KV piena misurate su tutti e tre i modelli; rumore run-to-run noto; harness validato | Non si procede: senza baseline nessun confronto è valido |
-| G2 | Il replay offline mostra almeno una policy con selection miss rate basso a budget ≤ 128K token su tracce reali | La KV fissa pura non è praticabile su questi modelli: si passa direttamente a L2 + L3 (testo e KV esatta su disco) |
-| G3 | L1 + L2 raggiungono i target di accuratezza entro 1M | Si aprono I6 (L3) e I7 (L4), in quest'ordine |
-| G4 | Target raggiunti oltre 1M e in multi-turn | Si documenta il limite raggiunto e si decide se ridurre l'ambizione (es. 2M al posto di 4M) |
+| **GA** | Esiste un workload misurato che supera un limite concreto: sessioni Hermes oltre il contesto servito, oppure N sessioni × ctx che non entrano, oppure decode a contesto lungo sotto una soglia fissata | Il progetto si riduce a R1 e a L2. Si chiude lì |
+| **GB** | Packing e `ik` passano i test di esattezza con output bit-identico. Memoria misurata con `ds4-bench` entro il 10% del calcolo. Nessuna regressione di t/s oltre il rumore | Si corregge o si abbandona il singolo intervento; R2 parte comunque |
+| **GC** | Il simulatore, su tracce reali e con cache calda ≤ 64K token equivalenti, deve mostrare tre cose: hit rate ≥ 99% in decode; letture per token entro le IOPS misurate sull'NVMe; unione delle selezioni per chunk di prefill tale da tenere il throughput stimato ≥ 70% della KV piena a 1M. Le soglie vanno fissate con i dati di R0, prima di guardare i risultati | Niente tier esatto. R4 solo per Qwen4 oltre 2M, altrimenti stop |
+| **GD** | Tier esatto: output bit-identico; decode a cache calda ≥ 90% della KV piena; prefill ≥ 70% a 1M; costo a freddo misurato e accettato | Si documenta il limite. R4 solo con un workload che lo richiede |
 
-### 6.2 Ciclo ricorsivo (test → fix → enhancement)
+**Ciclo per ogni iterazione** (`experiments/NNN-slug/`):
+1. ipotesi e card;
+2. simulatore, se applicabile;
+3. implementazione dietro opzione, con test bit-identico a feature spenta;
+4. review del diff da parte di un agente che non conosce le conclusioni;
+5. misure;
+6. analisi;
+7. decisione e aggiornamento di `REGISTRY.md`.
 
-Ogni iterazione è una cartella `experiments/NNN-slug/` e segue sempre gli stessi sette passi.
-
-| Passo | Cosa si fa | Modello |
-|---|---|---|
-| 1. Ipotesi | Card con: ipotesi, modifica, metrica, soglia di successo, cosa si farà in caso di successo o fallimento | Fable 5.2 (`architect`) |
-| 2. Replay offline | La modifica viene provata sulle tracce; se il miss rate non migliora, l'iterazione si chiude qui | Sonnet 5.5 (`harness-dev`) |
-| 3. Implementazione | Modifica nel fork, dietro opzione, con test di esattezza a feature spenta | Opus 5.5 (`kernel-dev`) |
-| 4. Review | Diff rivisto da un agente che non conosce le conclusioni dell'autore | Opus 5.5 (`reviewer`) |
-| 5. Proxy e task | Sweep sul GX10: prima i proxy, poi i task solo per le configurazioni che passano | Haiku 5.5 (`runner`) |
-| 6. Analisi degli errori | Per ogni item perso: la riga serviva ed era stata eliminata, oppure c'era e il modello non l'ha usata? | Fable 5.2 (`architect`) |
-| 7. Decisione | Tenere, correggere o scartare; aggiornare `REGISTRY.md`; se emerge una domanda teorica, aprire una nota nella traccia T | Fable 5.2 (`architect`) |
-
-**Regole del ciclo.**
-- Una sola variabile cambiata per iterazione.
-- Il passo 6 alimenta la teoria: ogni classe di errore ricorrente diventa una domanda per T1–T4, e ogni risultato teorico diventa una card.
-- Arresto di una linea dopo tre iterazioni consecutive senza miglioramento significativo sulla metrica della card.
-- Ogni cinque iterazioni: riesame con Fable 5.2 di tutto il registro, per decidere se cambiare direzione.
+Si cambia una sola variabile per iterazione. Una linea si ferma dopo tre iterazioni senza miglioramento significativo.
 
 ---
 
 ## 7. Task
 
-### F0 — Fondamenta
+Costi in giorni di lavoro, indicativi.
 
-| ID | Task | Modello | Output | Completato quando |
+### R0 — Misura del problema (circa 1 settimana)
+
+| ID | Task | Modello | Costo | Completato quando |
 |---|---|---|---|---|
-| F0.1 | Creare il fork, la struttura di §4, `CLAUDE.md` e i subagent | Sonnet 5.5 | Repository pronto | `make cuda-spark` e `make test` passano sul GX10 |
-| F0.2 | **Verificare sulle fonti primarie** tutte le affermazioni marcate come non verificate nel report (arxiv.org era bloccato durante la ricerca): formule dei metodi di merging, InfiniPot, LaCache, KeyDiff, Oskin, benchmark di Bayreuth | Sonnet 5.5 (`source-checker`) | `research/prior-art/REGISTER.md` con paper, data, versione, licenza del codice | Ogni meccanismo che il piano intende usare ha una riga con fonte letta direttamente |
-| F0.3 | Leggere le PR aperte di ds4 sul formato della KV (#1395, #1397) e lo stato di upstream | Sonnet 5.5 | Nota in `research/decisions/` | Si sa se L0 esiste già upstream |
-| F0.4 | Registro di design e regole brevettuali; elenco dei sette elementi da non implementare (§8) | Fable 5.2 | `research/decisions/ADR-000-freedom-to-operate.md` | Approvato da Patane; domande per il consulente elencate |
+| R0.1 | Dal server live: distribuzione delle lunghezze dei prompt Hermes, frequenza di `context_length_exceeded`, hit e miss della cache KV live e su disco con le loro cause, tempo di re-prefill | Sonnet 5.5 (analisi log), Haiku 5.5 (raccolta) | 0,5–1 | Tabella in `experiments/000-workload/` |
+| R0.2 | Curva di scala a KV piena su Qwen4 con `ds4-bench` fino a 1M (finestra notturna): prefill e decode t/s contro contesto, `kvcache_bytes` | Haiku 5.5 | 1 | Quantificato il termine dell'indexer; fissato il riferimento di velocità |
+| R0.3 | Leggere le PR upstream #1395 "FP8 KV cache" e #1397 "halve KV cache memory" | Sonnet 5.5 | 0,5 | Si sa se L0 esiste già o si sovrappone |
+| R0.4 | ADR-000 confine SGF, basato sul testo del paper (§8); registro di prior art ridotto ai meccanismi usati | Fable 5.2 | 1 | Approvato da Patane; domande per il consulente elencate |
+| R0.5 | Harness minimo sull'API C con logprob e snapshot di frontiera | Opus 5.5 | 3–5 | Gira su Qwen4 a 32K con KL e top-1 contro sé stesso = 0 |
 
-### F1 — Harness e baseline
+### R1 — Interventi esatti (2–3 settimane)
 
-| ID | Task | Modello | Output | Completato quando |
+| ID | Task | Modello | Costo | Completato quando |
 |---|---|---|---|---|
-| F1.1 | Runner contro `ds4-server` (API OpenAI-compatibile): prefill, snapshot, N domande, raccolta di logprob e tempi | Sonnet 5.5 | `harness/runner/` | Gira end-to-end su Qwen4-35B a 32K |
-| F1.2 | Generatore a haystack condiviso con i blocchi di §5, inclusi gli item senza sovrapposizione lessicale | Sonnet 5.5 | `harness/gen/` | Genera contesti da 32K a 4M con seed fissati |
-| F1.3 | Scorer e statistica: differenze appaiate, bootstrap a cluster, non inferiorità | Opus 5.5 | `harness/stats/` | Test unitari su dati sintetici con effetto noto |
-| F1.4 | Misure di base: byte per token reali (`ds4-bench`), prefill/decode per lunghezza, rumore run-to-run, latenza di lettura casuale dell'NVMe | Haiku 5.5 (`runner`) | `experiments/000-baseline/` | Tabella per i tre modelli |
-| F1.5 | Baseline a KV piena e baseline a pari memoria (testa-coda, summarize-and-compact) sulla suite | Haiku 5.5 lancia, Fable 5.2 valida | `experiments/001-baselines/` | Gate G1 |
+| R1.1 | **Packing FP4 su V4.1**: codici FP4 più scale per righe compresse e chiavi d'indice al posto dello storage F32. Primo test: round trip bit-identico. Nota: F16 non va bene, perché FP4 con scale a potenza di due può uscire dal range **[V]** (`ds4_deepseek41_cuda.cuh:673`) | Opus 5.5, review Opus 5.5 | 5–8 | KV circa 7x più piccola; output bit-identico; candidabile upstream |
+| R1.2 | **Qwen4: `ik_cache` ridotta a un ring** dopo il pooling del blocco. Prima va confermato che nessun altro percorso la legge (MTP, batched, save/load) **[I]**. Contropartita: è l'unica sorgente d'indice non ruotata | Opus 5.5 | 2–3 | −19% di KV, bit-identico |
+| R1.3 | **Allocazione KV a crescita**: blocchi su richiesta, pool condiviso fra slot di `--batched-session` | Opus 5.5, design Fable 5.2 | 4–6 | N sessioni corte non pagano N × ctx; bit-identico |
 
-### Traccia T — Teoria
+### R2 — Località (1–2 settimane)
 
-Ogni nota contiene: enunciato, derivazione, previsione verificabile, esperimento che la verifica.
+| ID | Task | Modello | Costo | Completato quando |
+|---|---|---|---|---|
+| R2.1 | Contatori di selezione per riga su GPU e unione per chunk di prefill (§5.2), con overhead misurato | Opus 5.5 | 3–4 | Dati raccolti su sessioni Hermes e su haystack sintetici fino a 1M (V4.1 fino a 128K) |
+| R2.2 | Simulatore di cache: hit rate e letture NVMe per token contro budget; latenza di lettura casuale dell'NVMe misurata | Sonnet 5.5, analisi Fable 5.2 | 2–3 | Gate GC |
 
-| ID | Domanda | Modello | Alimenta |
-|---|---|---|---|
-| T1 | **Bound d'errore.** Quanto cambia l'output di attention se un gruppo di righe viene eliminato o sostituito da una sola? Da riformulare per le tre geometrie reali: riga K=V condivisa fra 64–128 head (DeepSeek), latente MLA (GLM), GQA a blocchi da 4 token (Qwen) | Fable 5.2 (`theorist`) | Scelta dello score di eviction; I7 |
-| T2 | **Cache limitata e indexer appreso.** Quale frazione delle righe viene mai selezionata dal top-k? Con quale località temporale? Lo score accumulato dell'indexer è uno stimatore valido dell'importanza futura con domande non ancora note? Collegamento con la teoria del caching (LRU/LFU, working set) | Fable 5.2 (`theorist`) | I2, policy di I3, fattibilità di I6 |
-| T3 | **Posizioni oltre il range addestrato.** Costo della rimappatura per ogni famiglia: rotazione delta per chiavi già ruotate (DeepSeek, Qwen), rotazione in lettura (GLM 5.2), nessuna posizione (GLM 5.3 Flash) | Fable 5.2 (`theorist`) | I5 |
-| T4 | **Modello della gerarchia.** Dato un budget di RAM, come dividerlo fra set protetto, righe trattenute e chiavi di indice? Quando conviene rileggere testo (L2) e quando KV esatta da disco (L3), in funzione delle velocità di prefill e di NVMe misurate | Fable 5.2 (`theorist`) | Dimensionamento di L1–L3 |
+### R3 — Tier esatto (4–6 settimane)
 
-T2 parte subito dopo I1, perché ha bisogno delle tracce. T1 e T3 possono partire in parallelo a F1.
+| ID | Task | Modello | Costo | Completato quando |
+|---|---|---|---|---|
+| R3.1 | **L3 su Qwen4**: righe esatte su NVMe a blocchi, chiavi d'indice in RAM, cache calda guidata dai contatori, letture asincrone | Opus 5.5, disegno e debug Fable 5.2 | 15–25 | Gate GD |
+| R3.2 | (parallelo, se GA lo giustifica) **Indice a due stadi** anticipato, su tutti i layer sorgente o con chiavi di blocco a un livello in più | Opus 5.5 | 5–10 | Decode e prefill più veloci a contesto lungo; proxy entro tolleranza |
+| R3.3 | (parallelo) **L2 testuale per Hermes**: log completo lato server o proxy, con indice lessicale semplice (BM25, parole rare) esposto come tool | Sonnet 5.5, integrazione Opus 5.5 | 3–5 | Hermes recupera un fatto uscito dal contesto nel test di replay |
+| R3.4 | L3 su V4.1, se R1.1 e GD lo rendono utile. Attenzione: l'NVMe è già conteso da `--ssd-streaming` e dalle tabelle Engram | Opus 5.5 | da stimare | — |
 
-### Traccia I — Implementazione
+### R4 — Condizionale
 
-| ID | Task | Modello | Completato quando |
-|---|---|---|---|
-| I0 | **L0, formato compatto.** Se non già upstream: righe compresse in F16 (poi FP8 dove il contenuto è già quantizzato) su CUDA | Opus 5.5 (`kernel-dev`), review Opus 5.5 | Logit entro la tolleranza dei test esistenti; memoria dimezzata; candidabile come PR upstream |
-| I1 | **Strumentazione.** Opzione diagnostica che registra per ogni token e layer le righe selezionate dall'indexer e i loro score | Opus 5.5 (`kernel-dev`) | Tracce raccolte su sessioni agente reali e sulla suite, per i tre modelli; overhead misurato |
-| I2 | **Replay offline.** Simulatore in Python di policy di eviction sulle tracce: recency, frequenza di selezione, score accumulato, diversità delle chiavi (stile KeyDiff), pattern a scala (stile LaCache), combinazioni | Sonnet 5.5 (`harness-dev`), analisi Fable 5.2 | Classifica delle policy per budget; gate G2 |
-| I3 | **L1 su Qwen4-35B-A3B.** Indirezione slot→posizione, budget assoluto, eviction a blocchi fra un chunk di prefill e il successivo, set protetto (system prompt, finestra recente). Il prefill intra-chunk resta invariato | Opus 5.5 (`kernel-dev`), debug Fable 5.2 | Feature spenta: output bit-identico. Feature accesa: memoria costante verificata con `ds4-bench` fino a 4M |
-| I4 | **L2, log testuale.** Log completo della sessione incluso l'output dei tool, indice lessicale (parole rare, BM25), strumento per l'agente che rilegge un intervallo come testo | Sonnet 5.5 (`harness-dev`) per l'indice, Opus 5.5 per l'integrazione in `ds4_agent.c` | L'agente recupera un fatto evicted da L1 tramite L2 nel test di replay |
-| — | **Ciclo ricorsivo di §6.2** su L1 + L2, fino al gate G3 | vedi §6.2 | Gate G3 |
-| I5 | **Posizioni oltre 1M.** Implementare lo schema scelto in T3, a partire da GLM 5.3 Flash (nessuna RoPE: controllo naturale) | Opus 5.5 (`kernel-dev`) | Stream a 4M senza degrado attribuibile alle posizioni rispetto al controllo |
-| I6 | **L3, KV esatta su NVMe** (solo se G3 fallisce e T2 mostra località sufficiente). Righe evicted scritte a blocchi su disco, chiavi di indice compatte in RAM, rilettura asincrona quando selezionate | Opus 5.5 (`kernel-dev`), disegno Fable 5.2 | Decode entro il target con cache calda; costo a cache fredda misurato |
-| I7 | **L4, merge locale** (solo se resta un gap misurato). Merge di righe adiacenti con bias `log(count)` limitato, secondo T1 | Opus 5.5 (`kernel-dev`) | Migliora L1 a pari budget con intervallo che esclude lo zero |
-| I8 | **Porting e consolidamento.** GLM 5.3 Flash e DeepSeek V4 Flash (compressori non riavvolgibili: si toccano solo righe già emesse); `--batched-session`; documentazione | Opus 5.5, review finale Fable 5.2 | Gate G4 sui tre modelli; rapporto finale |
+| ID | Task | Condizione |
+|---|---|---|
+| R4.1 | L1 con perdita su Qwen4 oltre 2M: eviction a blocchi fra chunk, set protetto, baseline a pari memoria (testa-coda, summarize-and-compact) | Solo se GD fallisce per I/O e GA mostra un workload oltre 2M |
+| R4.2 | Posizioni oltre il range addestrato: linea di ricerca separata, solo con schemi pubblicati (InfLLM, ReAttention, DCA, Self-Extend) | Solo con un workload che lo richiede |
+
+**Tagliati rispetto alla revisione 1:**
+- I7/L4 (merge con `log(count)`): su V4.1 la riga è K=V, ruotata e quantizzata FP4, quindi una media non è rappresentabile; è inoltre vicino a SGF (§8).
+- T1, il bound d'errore: serviva solo a I7.
+- I5 e I8 su GLM 5.3 Flash e V4 Flash, che non ci sono.
+- F0.2 sulle formule di merging.
+- Metà della suite.
+- I sette subagent dedicati.
 
 ---
 
 ## 8. Confine con SGF e prior art
 
-Non è un parere legale. Le rivendicazioni di SGF sono ignote: non è stato trovato alcun numero di domanda.
+Non è un parere legale. Il paper (arXiv 2612.17084v1, SemGrav Inc., "patent pending") è stato letto per intero il 2026-12-14. Le rivendicazioni restano ignote: non è stato trovato alcun numero di domanda.
 
-**Elementi che appaiono specifici di SGF e che il progetto non implementa:**
-1. record unitario con centroide di chiave pre-rotazione, centroide di value, massa e posizione rappresentativa;
-2. merge globale della coppia più vicina fra centroidi pre-rotazione;
-3. frame di lettura fisso con mappa di età e spaziatura minima;
-4. layout di lettura a sei parti;
-5. enunciati testuali selezionati per sorpresa del modello, con recupero a quattro segnali;
-6. reidratazione per ri-prefill in un secondo contesto verso un pool KV valido per un turno;
-7. la combinazione di tutto questo.
+**Elementi di SGF che il progetto non implementa** (§ del paper tra parentesi):
 
-**Su cosa si costruisce, con data di pubblicazione anteriore:**
+1. Il record per entry fusa ("well"): centroide di chiave pre-rotazione, centroide di value, massa, posizione rappresentativa, contabilità di lettura e topic (§3.1).
+2. Il merge globale della coppia a costo minimo, scelta per distanza fra centroidi pre-rotazione ovunque nel campo e non per adiacenza. Il costo include protezione dei well letti attivamente, merge dei pesanti per ultimi e separazione per topic (§3.1).
+3. Il bias additivo sul logit di ogni entry fusa, che cresce con la sua massa (§3.1).
+4. La manutenzione del campo senza eviction per recency (§3.1):
+   - assorbimento con filtro dei token sink (punteggiatura, markup del template, token speciali);
+   - zona "bridge" fra finestra e campo;
+   - sostituzione dei well stantii;
+   - rilascio di un well che monopolizza un head;
+   - preferenza per il well giovane nel merge con uno vecchio;
+   - codebook di topic online costruito dalle chiavi del modello.
+5. Il frame di lettura fisso [0, A+S] (§3.2):
+   - query fissata ad A+S;
+   - banda dei well ordinata per età normalizzata;
+   - spaziatura min-gap;
+   - window e bridge riportati nel frame con rotazione composta dentro il grafo di decode.
+6. Il layout di lettura a sei parti `[anchor][gist wells][recalled pool][bridge][window][current token]` (§3.1).
+7. La memoria testuale con gate di scrittura (§3.3):
+   - enunciati scelti anche per sorpresa del modello;
+   - record con posizione vera, testo esatto del turno, span precedente e data;
+   - versioni superate tenute come copie "retired" collegate;
+   - paging RAM/disco dei record con voce d'indice in RAM.
+8. Il recall a **cinque** segnali (§3.4): rarità delle parole nello store, attention del prompt sul candidato, link fra record, data, storia degli aggiornamenti. I candidati sono i record che condividono parole di contenuto col prompt.
+9. La reidratazione (§3.4): ri-prefill di un record in un secondo contesto dietro il suo testo precedente originale, con KV ruotate nel frame e inserite in un pool valido per un solo turno.
+10. Gli input lunghi (§3.5): split corpo/coda, store per documento, record riassuntivo di frequenza delle parole.
+11. La combinazione di tutto questo (§3.6).
+
+**Distanza dei livelli del piano da SGF:**
+- **L0, L0b:** cambi di formato e allocazione, senza alcun elemento in comune.
+- **L3:** righe esatte e selezione appresa dal modello stesso. Nessun merge, nessun centroide, nessuna reidratazione. SGF pagina testo, non KV.
+- **L2:**
+  - tiene tutto il testo senza gate di sorpresa e lo rimette nel prompt come testo, mentre SGF dichiara "nothing pasted into the prompt" e reidrata come KV;
+  - l'indice resta lessicale semplice, con arte nota anteriore nella patch di Oskin (novembre 2026, MIT);
+  - non si adottano la selezione a più segnali, le copie retired né lo split corpo/coda.
+- **L1 (condizionale):**
+  - elimina righe, mentre SGF dichiara "no recency-based eviction";
+  - il set protetto ha arte nota nei sink di StreamingLLM (2023);
+  - non si filtra la punteggiatura come fa SGF all'assorbimento.
+- **R4.2:** solo schemi di posizione pubblicati, mai il frame a query fissata con banda per età.
+
+**Prior art usata:**
 
 | Meccanismo del piano | Prior art |
 |---|---|
-| Sink più finestra recente, posizioni interne alla cache | StreamingLLM (2023, MIT) |
-| Budget assoluto con compattazione ripetuta | InfiniPot (2024), LaCache (2025, BSD-3) |
-| Eviction a blocchi in prefill senza leggere l'attention | KeyDiff (2025) |
-| Rimappatura delle posizioni entro il range addestrato | Self-Extend, DCA, InfLLM (2024), ReAttention (2024, MIT) |
-| Indice lessicale di parole rare, rilettura di KV lontane | Patch Oskin per llama.cpp (nov 2026, MIT) |
-| Bias `log(count)` per entry fuse (solo I7) | ToMe (2022, solo l'idea: codice CC-BY-NC), KeepKV, AsymKV (2025, Apache-2.0) |
+| Sink più finestra recente | StreamingLLM (2023, MIT) |
+| Cache calda su storage esatto, selezione da segnali interni del modello | InfLLM (2024, MIT), EM-LLM (2024, MIT), patch Oskin (nov 2026, MIT) |
+| Eviction a blocchi in prefill senza leggere l'attention (solo L1) | KeyDiff (2025), InfiniPot (2024), LaCache (2025, BSD-3) |
+| Indice lessicale di parole rare | Patch Oskin (nov 2026, MIT) |
+| Rimappatura posizionale (solo R4.2) | Self-Extend, DCA, InfLLM (2024), ReAttention (2024, MIT) |
 | Testo come memoria a lungo termine per agenti | Observation masking, agenti a filesystem (2025) |
 
-L2 differisce da SGF per costruzione: conserva tutto il testo senza selezione, e lo riporta come testo nel prompt, non come KV.
-
-**Azioni:** registro di prior art (F0.2), ADR (F0.4), nessun codice senza licenza o con licenza non commerciale (ToMe, InfiniteHiP, repository senza file LICENSE), consulente prima di consegne a clienti.
+**Azioni:**
+- ADR-000 (R0.4);
+- registro di prior art limitato ai meccanismi usati;
+- nessun codice senza licenza o con licenza non commerciale (ToMe, InfiniteHiP, repository senza LICENSE);
+- nessun codice da reimplementazioni di SGF;
+- niente del suo vocabolario (well, field, orbital, gist, bridge, anchor) in codice e documenti;
+- pubblicare presto il proprio design in modo databile, con un commit pubblico sul fork;
+- consulente prima di qualunque consegna a clienti.
 
 ---
 
@@ -284,24 +294,31 @@ L2 differisce da SGF per costruzione: conserva tutto il testo senza selezione, e
 
 | Rischio | Segnale | Risposta |
 |---|---|---|
-| L'obiettivo pieno non è raggiungibile senza training | G2 o G3 falliscono | Il piano degrada in modo utile: L0 + L2 + L3 danno comunque RAM fissa con disco lineare |
-| L'indexer seleziona righe senza località | T2: selezioni quasi uniformi sulla storia | L1 non può funzionare; si punta su L3 con letture a blocchi, oppure si riduce il target di contesto |
-| Il prefill batch assume righe contigue | Test di esattezza rossi in I3 | Eviction solo fra chunk, mai dentro; è già la scelta di base |
-| Upstream cambia in fretta (ds4 è beta) | Conflitti a ogni rebase | Modifiche concentrate in pochi punti; rebase settimanale; tracce e harness indipendenti dal codice |
-| Overfitting sulla suite | Guadagni che spariscono sui seed di report | Seed separati, item originali, replay di sessioni reali come verifica finale |
-| I proxy non predicono i task | Correlazione proxy-task bassa nei dati di F1.5 | I proxy restano solo filtro negativo; più peso al replay offline |
-| Costo dei run a 1M–4M | Un prefill da 4M dura oltre un'ora sullo Spark | Haystack condivisi, snapshot riusati, lunghezze massime solo ai gate |
+| Il problema non esiste per il workload reale | R0.1: Hermes resta molto sotto il `--ctx` servito | Ci si ferma a R1 e L2 (gate GA) |
+| Il round trip FP4 non è bit-identico | Test R1.1 rosso | Si studia dove si perde (scale, arrotondamento); altrimenti si abbandona R1.1 |
+| Le selezioni non hanno località, soprattutto in prefill | R2: unione per chunk vicina alla storia intera | Niente L3; R4 solo per Qwen4 oltre 2M |
+| Contesa NVMe fra tier KV, streaming degli esperti ed Engram su V4.1 | Latenze in coda nelle misure R2.2 | L3 prima su Qwen4, che non fa streaming degli esperti |
+| Interazione con le nostre patch: DSpark batched, lookup drafting, loop adapter tengono snapshot di frontiera e copiano contatori di riga | Test di esattezza rossi con speculazione attiva | Ogni intervento esatto va provato anche con speculazione e loop |
+| Formato dei checkpoint su disco (`--kv-disk-dir`) e ABI del payload | Sessioni salvate non ricaricabili | Nuova versione del formato, con ricostruzione per prefill dalle vecchie |
+| OOM durante i run lunghi abbatte Hermes | — | Limite di memoria per i processi di test; run lunghi in finestre con il server fermo |
+| Upstream lavora già sul formato (PR #1395, #1397) | R0.3 | Allinearsi o contribuire invece di duplicare |
+| Upstream cambia in fretta | Conflitti a ogni rebase | Modifiche concentrate in pochi punti; rebase settimanale |
 
 ---
 
-## 10. Ordine di esecuzione consigliato
+## 10. Ordine di esecuzione
 
-1. F0.1, F0.3, F0.4 → poi F0.2 in background.
-2. F1.1–F1.4, con T1 e T3 in parallelo.
-3. F1.5 → gate G1.
-4. I0 e I1 → T2 e I2 → gate G2.
-5. I3 e I4 → ciclo ricorsivo → gate G3.
-6. I5; se servono, I6 e poi I7 → gate G4.
-7. I8 e rapporto finale.
+1. R0.1 e R0.3 subito; R0.2 nella prima finestra notturna; R0.4 e R0.5 in parallelo.
+2. Gate GA.
+3. R1.1, R1.2, R1.3, poi gate GB. R2.1 può partire in parallelo a R1.
+4. R2.2, poi gate GC.
+5. R3.1, con R3.2 e R3.3 in parallelo se GA li giustifica, poi gate GD.
+6. R4 solo se GD fallisce e un workload lo richiede.
 
-Deliverable intermedi utili anche se il progetto si ferma prima: L0 (memoria dimezzata, proponibile upstream), l'harness di valutazione a contesto lungo per ds4, il log lossless per l'agente, e le statistiche di selezione dell'indexer, che oggi non risultano pubblicate per nessuno di questi modelli.
+**Deliverable utili anche se il progetto si ferma presto:**
+- packing FP4 di V4.1, circa 7x di KV in meno, proponibile upstream;
+- `ik_cache` ridotta su Qwen4;
+- allocazione KV a crescita per il multi-sessione;
+- harness sull'API C con logprob;
+- statistiche di selezione dell'indexer, oggi non pubblicate per questi modelli;
+- log testuale per Hermes.
