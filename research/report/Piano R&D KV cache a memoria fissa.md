@@ -42,7 +42,7 @@ L3 e L4 si aprono solo se le misure lo giustificano (§6, gate G3 e G4).
 | # | Assunzione usata nel piano | Se non vale |
 |---|---|---|
 | A1 | È disponibile un GX10/DGX Spark (128 GB) raggiungibile via SSH dal PC, dedicabile ai benchmark per sessioni di ore | Senza hardware GB10 la traccia implementativa non parte; resta eseguibile solo la traccia teorica |
-| A2 | Il lavoro vive in un **nuovo repository privato**, fork di `antirez/ds4`, non in VulkanoOS | Va deciso dove tenere codice ed esperimenti |
+| A2 | Il lavoro vive nel fork `Gotrek77/ds4` di `antirez/ds4` | Va deciso dove tenere codice ed esperimenti |
 | A3 | Backend target: solo CUDA (`make cuda-spark`). Metal e ROCm fuori perimetro | Ogni backend in più moltiplica i kernel da toccare |
 | A4 | Workload principale: agente di coding a sessione lunga (`ds4-agent` / `ds4-server`) | Cambia la composizione dei benchmark (§5) |
 | A5 | Modelli in ordine: Qwen4-35B-A3B (iterazione veloce), GLM 5.3 Flash (nessuna RoPE), poi DeepSeek V4 Flash | — |
