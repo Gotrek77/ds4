@@ -567,6 +567,52 @@ __global__ void router(int *selected, float *weights, const float *logits,
     if (tid < NS) weights[(uint64_t)t * NS + tid] /= red[tid];
 }
 
+/* One lane's share of a Q4_K row dot product. Unit u covers 32 values of
+ * super-block u/8 from a single 16-byte qs load: 16 low nibbles of one
+ * 32-value group and 16 high nibbles of the next. Scales and minimums apply
+ * once per 16 values, d*sc*sum(q*x) - dmin*mn*sum(x), instead of per value:
+ * fewer, wider loads keep the expert matvec near DRAM bandwidth. */
+__device__ __forceinline__ void q4k_scale_min(const uint8_t *s, unsigned g, float &sc, float &mn) {
+    if (g < 4) { sc = s[g]&63; mn = s[g+4]&63; }
+    else { sc = (s[g+4]&15)|((s[g-4]>>6)<<4); mn = (s[g+4]>>4)|((s[g]>>6)<<4); }
+}
+
+template<bool PAIR>
+__device__ __forceinline__ void q4k_unit(const char *r0, const char *r1, const float *x, unsigned u,
+        float &a, float &b) {
+    const unsigned sb = u>>3, pp = (u>>1)&3, h = u&1;
+    const float *xl = x + sb*256 + pp*64 + h*16, *xh = xl + 32;
+    float xs_lo = 0, xs_hi = 0;
+    float4 xlo[4], xhi[4];
+    #pragma unroll
+    for (unsigned k = 0; k < 4; k++) {
+        xlo[k] = *(const float4 *)(xl+4*k); xhi[k] = *(const float4 *)(xh+4*k);
+        xs_lo += xlo[k].x+xlo[k].y+xlo[k].z+xlo[k].w;
+        xs_hi += xhi[k].x+xhi[k].y+xhi[k].z+xhi[k].w;
+    }
+    #pragma unroll
+    for (unsigned m = 0; m < (PAIR ? 2 : 1); m++) {
+        const char *blk = (m ? r1 : r0) + (uint64_t)sb*144;
+        const uint4 q = *(const uint4 *)(blk+16+pp*32+h*16);
+        const unsigned w[4] = {q.x, q.y, q.z, q.w};
+        float s_lo = 0, s_hi = 0;
+        #pragma unroll
+        for (unsigned k = 0; k < 4; k++) {
+            const unsigned v = w[k];
+            s_lo += (float)(v&15)*xlo[k].x + (float)((v>>8)&15)*xlo[k].y +
+                    (float)((v>>16)&15)*xlo[k].z + (float)((v>>24)&15)*xlo[k].w;
+            s_hi += (float)((v>>4)&15)*xhi[k].x + (float)((v>>12)&15)*xhi[k].y +
+                    (float)((v>>20)&15)*xhi[k].z + (float)(v>>28)*xhi[k].w;
+        }
+        const float d = __half2float(*(const __half *)blk), dm = __half2float(*(const __half *)(blk+2));
+        float sc0, mn0, sc1, mn1;
+        q4k_scale_min((const uint8_t *)blk+4, 2*pp, sc0, mn0);
+        q4k_scale_min((const uint8_t *)blk+4, 2*pp+1, sc1, mn1);
+        const float part = d*(sc0*s_lo + sc1*s_hi) - dm*(mn0*xs_lo + mn1*xs_hi);
+        if (m) b += part; else a += part;
+    }
+}
+
 template<unsigned TYPE, bool DOWN, bool BF16_SHARED = false>
 __global__ void moe_mv(float *out, const float *x, const int *selected,
         const char *w0, const char *w1, const char *sh0, const char *sh1,
@@ -601,7 +647,12 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
         const int e = selected[(uint64_t)t * NS + slot];
         if (e >= 0 && (unsigned)e < NE) {
             const uint64_t off = ((uint64_t)e * M + row) * rb;
-            if ((TYPE == 16 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
+            if (TYPE == 12 && !((uintptr_t)xt&15) && !(K&255) && !(rb&15) && !((uintptr_t)w0&15) &&
+                (DOWN || !((uintptr_t)w1&15))) {
+                for (unsigned u = threadIdx.x&31; u < K/32; u += 32)
+                    q4k_unit<!DOWN>(w0+off, DOWN ? NULL : w1+off, xt, u, a, b);
+                a = sum(a); b = sum(b);
+            } else if ((TYPE == 16 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
                 for (unsigned i = (threadIdx.x&31)*4; i < K; i += 128) {
                     const float4 xv = *(const float4 *)(xt+i);
                     const float4 av = value4<TYPE>(w0+off,i,grid_table,sign_table);

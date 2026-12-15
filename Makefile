@@ -587,6 +587,17 @@ tests/test_cuda_q8_rows: tests/test_cuda_q8_rows.o ds4_cuda.o ds4_image.o $(MMQ_
 test-cuda-q8-rows: tests/test_cuda_q8_rows
 	./tests/test_cuda_q8_rows
 
+tests/test_cuda_qwen4_moe_mv.o: tests/test_cuda_qwen4_moe_mv.c ds4_gpu.h
+	$(CC) $(QUALITY_CFLAGS) -I. -c -o $@ $<
+
+tests/test_cuda_qwen4_moe_mv: tests/test_cuda_qwen4_moe_mv.o ds4_cuda.o ds4_image.o $(MMQ_OBJS)
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+
+.PHONY: test-cuda-qwen4-moe-mv
+test-cuda-qwen4-moe-mv: tests/test_cuda_qwen4_moe_mv
+	./tests/test_cuda_qwen4_moe_mv 1
+	./tests/test_cuda_qwen4_moe_mv 2
+
 tests/test_cuda_q8_pair.o: tests/test_cuda_q8_pair.cu ds4_gpu.h
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -c -o $@ $<
 
@@ -1570,6 +1581,7 @@ clean:
 	rm -f tests/test_deepseek41_metal
 	rm -f tests/test_deepseek41_cuda
 	rm -f tests/test_cuda_q8_rows
+	rm -f tests/test_cuda_qwen4_moe_mv
 	rm -f tests/test_cuda_q8_pair
 	rm -f tests/test_cuda_reductions
 	rm -f tests/test_cuda_indexer
