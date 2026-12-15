@@ -542,19 +542,22 @@ __global__ void router(int *selected, float *weights, const float *logits,
         float best = -1;
         unsigned id = UINT_MAX;
         for (unsigned e = tid; e < NE; e += 256) if (p[e] > best) { best = p[e]; id = e; }
-        maxima[tid] = best; ids[tid] = id;
-        __syncthreads();
-        for (unsigned stride = 128; stride; stride /= 2) {
-            if (tid < stride && (maxima[tid + stride] > maxima[tid] ||
-                (maxima[tid + stride] == maxima[tid] && ids[tid + stride] < ids[tid]))) {
-                maxima[tid] = maxima[tid + stride]; ids[tid] = ids[tid + stride];
-            }
-            __syncthreads();
+        /* Largest probability, lowest expert id on ties: the result does not
+         * depend on the reduction order, so warp shuffles and one pass over
+         * the warp winners replace the eight-step shared-memory tree. */
+        for (unsigned off = 16; off; off >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffff, best, off);
+            const unsigned oi = __shfl_xor_sync(0xffffffff, id, off);
+            if (ob > best || (ob == best && oi < id)) { best = ob; id = oi; }
         }
+        if (!(tid & 31)) { maxima[tid / 32] = best; ids[tid / 32] = id; }
+        __syncthreads();
         if (!tid) {
-            selected[(uint64_t)t * NS + s] = ids[0];
-            weights[(uint64_t)t * NS + s] = maxima[0];
-            p[ids[0]] = -1;
+            for (unsigned w = 1; w < blockDim.x / 32; w++)
+                if (maxima[w] > best || (maxima[w] == best && ids[w] < id)) { best = maxima[w]; id = ids[w]; }
+            selected[(uint64_t)t * NS + s] = id;
+            weights[(uint64_t)t * NS + s] = best;
+            p[id] = -1;
         }
         __syncthreads();
     }
@@ -1816,9 +1819,19 @@ __global__ void hc_mix(float *out, const float *xn, const float *lo,
         const char *row = up+((uint64_t)stream*E+d)*rb;
         if (!(rank%4) && rank <= 512 &&
             !(TYPE == 0 ? (uintptr_t)row&15 : TYPE == 1 ? (uintptr_t)row&7 : 0)) {
-            for (unsigned r = l*4; r < rank; r += 32) {
-                const float4 w = value4<TYPE>(row,r,NULL,NULL), v = *(const float4 *)(activated+r);
-                a += w.x*v.x; a += w.y*v.y; a += w.z*v.z; a += w.w*v.w;
+            if (rank == 256) {
+                /* Qwen4-35B's rank: a fixed trip count issues all eight loads
+                 * at once; each lane keeps the same elements and order. */
+                #pragma unroll
+                for (unsigned r = l*4; r < 256; r += 32) {
+                    const float4 w = value4<TYPE>(row,r,NULL,NULL), v = *(const float4 *)(activated+r);
+                    a += w.x*v.x; a += w.y*v.y; a += w.z*v.z; a += w.w*v.w;
+                }
+            } else {
+                for (unsigned r = l*4; r < rank; r += 32) {
+                    const float4 w = value4<TYPE>(row,r,NULL,NULL), v = *(const float4 *)(activated+r);
+                    a += w.x*v.x; a += w.y*v.y; a += w.z*v.z; a += w.w*v.w;
+                }
             }
         } else {
             for (unsigned r = l; r < rank; r += 8)
