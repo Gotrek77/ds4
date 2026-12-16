@@ -71,5 +71,5 @@ Con `--ctx 100000`, Qwen4 occupa 2,69 GiB di KV (2,10 grezza e 0,59 compressa) s
 
 ## Da fare per chiudere R0.1 su dati veri
 
-- Conservare i log di `ds4srv-hermes` oltre la vita del container: per esempio `--log-driver journald` (il journald del gx10 è già persistente), oppure un `docker logs` periodico su file. Questo cambia il server live e richiede l'OK di Patanè.
+- **Fatto il 2026-12-16 alle 11:23 UTC:** `ds4srv-hermes` è stato ricreato con `--log-driver journald --log-opt tag=ds4srv-hermes`. Il journald del gx10 è persistente, con un limite di 1 GB. Per leggerli: `journalctl CONTAINER_NAME=ds4srv-hermes`. Lo script vecchio è in `start-server.sh.bak-2026-12-16`; le 55 righe del container precedente sono in `/mnt/data/hermes-work/ds4srv-hermes-2026-12-15.log`.
 - Dopo una settimana di uso: estrarre le righe `live kv cache miss ... reason=` e le righe `prefill`, che danno direttamente i miss per causa e il tempo di re-prefill.
