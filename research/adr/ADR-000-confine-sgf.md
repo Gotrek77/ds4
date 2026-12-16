@@ -1,6 +1,6 @@
 # ADR-000 — Confine con SGF (SemGrav)
 
-- **Stato:** proposta, in attesa di approvazione di Patanè.
+- **Stato:** approvata da Patanè il 2026-12-16.
 - **Data:** 2026-12-16.
 - **Non è un parere legale.** Le domande per il consulente sono in fondo.
 
