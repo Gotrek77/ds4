@@ -1298,8 +1298,10 @@ static void rope_ref(double *x, uint32_t n_rot, uint32_t pos, double base) {
 /* Decode n_pos tokens one at a time through prep / block keys / scoring /
  * expand / attention and compare against a reference that recomputes the
  * selection.  k_blocks is small so the sparse path is exercised early. */
+/* ik_ring: rows of the raw indexer-key cache, 0 for the full context; the
+ * CUDA/ROCm kernels index it by pos % rows. */
 static void test_attention(arena_t *a, uint32_t H, uint32_t Hkv, uint32_t D, uint32_t n_rot,
-                           uint32_t Hi, uint32_t Di, uint32_t k_blocks, uint32_t n_pos) {
+                           uint32_t Hi, uint32_t Di, uint32_t k_blocks, uint32_t n_pos, uint32_t ik_ring) {
     const uint32_t ratio = 4, cap = n_pos + 4, group = H / Hkv;
     const double base = 1.0e7, eps = 1e-6;
     const float scale = 1.0f / sqrtf((float)D);
@@ -1421,7 +1423,7 @@ static void test_attention(arena_t *a, uint32_t H, uint32_t Hkv, uint32_t D, uin
     ds4_gpu_tensor *gkc = ds4_gpu_tensor_alloc((uint64_t)cap * Hkv * D * 2);
     ds4_gpu_tensor *gvc = ds4_gpu_tensor_alloc((uint64_t)cap * Hkv * D * 2);
     ds4_gpu_tensor *giqo = upload(NULL, (uint64_t)Hi * Di);
-    ds4_gpu_tensor *gikc = upload(NULL, (uint64_t)cap * Di);
+    ds4_gpu_tensor *gikc = upload(NULL, (uint64_t)(ik_ring ? ik_ring : cap) * Di);
     ds4_gpu_tensor *gbk = ds4_gpu_tensor_alloc((uint64_t)(cap / ratio + 1) * Di * 2);
     ds4_gpu_tensor *gscore = upload(NULL, (uint64_t)(cap / ratio + 1));
     ds4_gpu_tensor *gselb = ds4_gpu_tensor_alloc((uint64_t)k_blocks * 4);
@@ -1478,7 +1480,7 @@ static void test_attention(arena_t *a, uint32_t H, uint32_t Hkv, uint32_t D, uin
         ds4_gpu_tensor_free(vv); ds4_gpu_tensor_free(vk); ds4_gpu_tensor_free(vqg);
     }
     char name[96];
-    snprintf(name, sizeof(name), "attention H=%u/%u D=%u k=%u n=%u", H, Hkv, D, k_blocks, n_pos);
+    snprintf(name, sizeof(name), "attention H=%u/%u D=%u k=%u n=%u ik_ring=%u", H, Hkv, D, k_blocks, n_pos, ik_ring);
     check_tensor(name, gout, ref_out, (uint64_t)n_pos * H * D, 5e-4);   /* half KV; block order differs */
 
     ds4_gpu_tensor_free(gout); ds4_gpu_tensor_free(gnsel); ds4_gpu_tensor_free(gselt); ds4_gpu_tensor_free(gselb);
@@ -4774,8 +4776,12 @@ int main(void) {
     test_router(&arena, 512, 10, 3);
     test_router(&arena, 32, 10, 5);
     printf("attention\n");
-    test_attention(&arena, 24, 2, 256, 64, 4, 128, 2, 21);
-    test_attention(&arena, 4, 2, 32, 8, 4, 32, 2, 30);
+    test_attention(&arena, 24, 2, 256, 64, 4, 128, 2, 21, 0);
+    test_attention(&arena, 4, 2, 32, 8, 4, 32, 2, 30, 0);
+#ifndef __APPLE__
+    /* a 6-row ring wraps mid-block several times over 30 positions */
+    test_attention(&arena, 4, 2, 32, 8, 4, 32, 2, 30, 6);
+#endif
 #ifdef __APPLE__
     test_attention_rows(&arena);
 #endif
