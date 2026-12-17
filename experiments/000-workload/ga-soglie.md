@@ -26,5 +26,5 @@ R0.2 è finita con rc=0 in 38 minuti (`gx10:/mnt/data/ds4test/r02/`, build 72d6b
 **GA fallisce in senso buono.** Su GB10 la KV piena regge già 1M di contesto. Il contesto lungo si ottiene alzando `--ctx`, e il piano si riduce a R1 (margine di memoria) e L2.
 
 Note:
-- A 1M `kvcache_bytes` vale 0: lo snapshot non è stato scritto. ds4-bench apre un contesto di 1 048 705 token, oltre il nativo 1 048 576, e lo segnala nel log. Le misure di velocità sono valide; la causa va verificata.
+- A 1M `kvcache_bytes` vale 0 per come è fatto ds4-bench, non per un guasto. La colonna è la dimensione dello snapshot (`ds4_bench.c:1070`), e lo snapshot si salva solo se `frontier < ctx_max` (`ds4_bench.c:867`, serve a ripristinare la sessione dopo il decode). All'ultimo passo non serve. Estrapolando la crescita lineare (+6.88 GB ogni 256K), a 1M servono circa 27.6 GB (25.7 GiB), in linea con i 28.21 GiB di KV previsti.
 - U3 verifica solo la memoria. Non è stato verificato se il server gestisce 4 sessioni in parallelo.
