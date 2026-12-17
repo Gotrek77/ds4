@@ -230,8 +230,15 @@ int main(void) {
     const uint64_t split_attention = UINT64_C(3) * 24u * 64u * 258u * 4u;
     const uint64_t logit_buffers = UINT64_C(12) * 248320u * 4u;
     ds4_context_memory m = estimate(4096, 128);
+    /* The raw indexer keys are a ring of round_up4(chunk + 19) rows (20 for a
+     * one-token chunk); DS4_QWEN4_IK_RING=0 restores one row per position. */
     const ds4_context_memory large_ctx = estimate(INT_MAX, 1);
     assert(large_ctx.compressed_bytes == UINT64_C(13) *
+        (UINT64_C(20) * 128u * 4u + ((uint64_t)INT_MAX / 4u + 1u) * 128u * 2u));
+    assert(setenv("DS4_QWEN4_IK_RING", "0", 1) == 0);
+    const ds4_context_memory large_full = estimate(INT_MAX, 1);
+    assert(unsetenv("DS4_QWEN4_IK_RING") == 0);
+    assert(large_full.compressed_bytes == UINT64_C(13) *
         ((uint64_t)INT_MAX * 128u * 4u + ((uint64_t)INT_MAX / 4u + 1u) * 128u * 2u));
     assert(m.scratch_bytes >= 4u * recurrent + split_attention + logit_buffers +
                               UINT64_C(128) * (10240u + 4u) * 4u);
@@ -240,7 +247,9 @@ int main(void) {
     assert(m.total_bytes < UINT64_C(1024) * 1024u * 1024u);
     ds4_context_memory two = estimate(4096, 2);
     ds4_context_memory one = estimate(4096, 1);
-    assert(two.raw_bytes == one.raw_bytes && two.compressed_bytes == one.compressed_bytes);
+    /* chunk 2 vs 1: the ik ring grows from 20 to 24 rows in 13 attention layers */
+    assert(two.raw_bytes == one.raw_bytes &&
+           two.compressed_bytes - one.compressed_bytes == UINT64_C(13) * 4u * 128u * 4u);
     assert(two.scratch_bytes - one.scratch_bytes >= (10240u + 4u) * 4u);
 
     ds4_context_memory resident = ds4_context_memory_estimate_with_prefill_mode(
