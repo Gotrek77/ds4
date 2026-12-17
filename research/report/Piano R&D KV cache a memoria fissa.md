@@ -1,6 +1,6 @@
 # Piano R&D — KV cache a memoria fissa per DwarfStar 4
 
-Data: 2026-12-14 · Revisione 2 · Stato: bozza da approvare · Esecuzione: dal PC di Patane con Claude CLI, prove sul GX10
+Data: 2026-12-14 · Revisione 2 · Stato: **chiuso il 2026-12-17** (esito in `experiments/REGISTRY.md`) · Esecuzione: dal PC di Patane con Claude CLI, prove sul GX10
 
 Documenti di base (stessa cartella):
 - `research/report/KV cache a memoria fissa.md`: report di sintesi della deep research.
