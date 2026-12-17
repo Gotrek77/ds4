@@ -1109,6 +1109,25 @@ static uint32_t qwen4_prefill_chunk_resolve(uint32_t ctx, uint32_t requested) {
     return chunk > ctx ? ctx : chunk;
 }
 
+/* Rows of each attention layer's raw indexer-key cache. Only block_key reads
+ * it, and only the blocks a chunk completes: the chunk plus the up to three
+ * rows of the open head block. The kernels index it by pos % rows, so a ring
+ * of chunk + 3 rows (+16 margin, rounded to whole blocks) is exact; rows ==
+ * ctx keeps the old layout. DS4_QWEN4_IK_RING=0 disables the ring.
+ * shortcut: Metal kernels still index by pos, so Metal keeps ctx rows until
+ * they take the ring size too. */
+static uint32_t qwen4_ik_cache_rows(uint32_t ctx, uint32_t cap_tokens) {
+#ifdef DS4_HAS_QWEN4_METAL
+    (void)cap_tokens;
+    return ctx;
+#else
+    const char *env = getenv("DS4_QWEN4_IK_RING");
+    if (env && strcmp(env, "0") == 0) return ctx;
+    const uint64_t ring = ((uint64_t)cap_tokens + 3u + 16u + 3u) & ~(uint64_t)3u;
+    return ring < ctx ? (uint32_t)ring : ctx;
+#endif
+}
+
 static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t prefill_chunk) {
     ds4_context_memory m = {0};
     /* Match the bounded graph workspace, including CPU staging. This API
@@ -1134,7 +1153,8 @@ static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t pre
     m.raw_cap = ctx;
     m.comp_cap = (uint32_t)blocks;
     m.raw_bytes = (uint64_t)n_attn * ctx * kv_row + (uint64_t)ctx * 16u;
-    m.compressed_bytes = (uint64_t)n_attn * ((uint64_t)ctx * DS4_N_INDEXER_HEAD_DIM * 4u + blocks * DS4_N_INDEXER_HEAD_DIM * 2u);
+    m.compressed_bytes = (uint64_t)n_attn * ((uint64_t)qwen4_ik_cache_rows(ctx, (uint32_t)T) * DS4_N_INDEXER_HEAD_DIM * 4u +
+                                            blocks * DS4_N_INDEXER_HEAD_DIM * 2u);
     const uint64_t old_row = 12u * hc_dim + 24u * E + (used + 1u) * (E + 2u * F) + 2u * blocks;
     /* qwen4_graph_alloc: eight HC chunks; decode attention has 64 splits.
      * Keep these constants available to the CPU-only memory estimator. */
@@ -61384,7 +61404,8 @@ private_state:
         } else {
             g->layer_k_cache[il] = ds4_gpu_tensor_alloc((uint64_t)ctx_cap * kv_dim * 2u);
             g->layer_v_cache[il] = ds4_gpu_tensor_alloc((uint64_t)ctx_cap * kv_dim * 2u);
-            g->layer_ik_cache[il] = qwen4_graph_alloc_f32((uint64_t)ctx_cap * DS4_N_INDEXER_HEAD_DIM);
+            g->layer_ik_cache[il] = qwen4_graph_alloc_f32((uint64_t)qwen4_ik_cache_rows(ctx_cap, cap_tokens) *
+                                                          DS4_N_INDEXER_HEAD_DIM);
             g->layer_block_key[il] = ds4_gpu_tensor_alloc((uint64_t)g->n_block_cap * DS4_N_INDEXER_HEAD_DIM * 2u);
             ok = ok && g->layer_k_cache[il] && g->layer_v_cache[il] && g->layer_ik_cache[il] && g->layer_block_key[il];
         }
@@ -62865,27 +62886,40 @@ static bool qwen4_graph_mtp_cache_steps(ds4_qwen4_gpu_graph *g, const ds4_model 
  * predictor attention. Zero keys still participate in its softmax: this is
  * a cold draft prefix, not an exact replacement for the prepared history.
  * Target caches/logits and subsequent draft verification are unchanged. */
+/* Zero rows [idx, idx + T) of a cache indexed by pos % rows (rows = its size). */
+static bool qwen4_cache_zero_rows(ds4_gpu_tensor *cache, uint64_t row_bytes, uint32_t idx, uint32_t T) {
+    const uint64_t rows = ds4_gpu_tensor_bytes(cache) / row_bytes;
+    if (!rows || T > rows || row_bytes % sizeof(float)) return false;
+    const uint64_t start = idx % rows, n1 = T < rows - start ? T : rows - start;
+    const uint64_t span[2][2] = {{start, n1}, {0, T - n1}};
+    bool ok = true;
+    for (uint32_t s = 0; s < 2u && ok && span[s][1]; s++) {
+        const uint64_t bytes = span[s][1] * row_bytes;
+        ds4_gpu_tensor *view = ds4_gpu_tensor_view(cache, span[s][0] * row_bytes, bytes);
+        /* IEEE half and float share the all-zero representation. */
+        ok = view && ds4_gpu_tensor_fill_f32(view, 0.0f, bytes / sizeof(float));
+        ds4_gpu_tensor_free(view);
+    }
+    return ok;
+}
+
 static bool qwen4_graph_mtp_cache_cold(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                       const ds4_weights *w, uint32_t idx, uint32_t T) {
     if (!g->mtp_R || !T || idx > g->mtp_pos || idx > g->ctx_cap ||
         T > g->ctx_cap - idx) return false;
+    const uint64_t ik_bytes = (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
+    /* An ik ring must keep the head block's real rows while T rows are cleared. */
+    const uint64_t ik_rows = ds4_gpu_tensor_bytes(g->layer_ik_cache[DS4_N_LAYER - 1u]) / ik_bytes;
+    if (ik_rows < g->ctx_cap && (uint64_t)T + 3u > ik_rows) return false;
     /* Metal fills shared tensors on the host. Drain prior work before
      * clearing them; CUDA fills are ordered before the pooling dispatch. */
     if (!ds4_gpu_synchronize()) return false;
     const uint32_t il = DS4_N_LAYER - 1u;
     const uint64_t kv_bytes = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
-    const uint64_t ik_bytes = (uint64_t)DS4_N_INDEXER_HEAD_DIM * sizeof(float);
     ds4_gpu_tensor *cache[] = {g->layer_k_cache[il], g->layer_v_cache[il], g->layer_ik_cache[il]};
     const uint64_t row_bytes[] = {kv_bytes, kv_bytes, ik_bytes};
     bool ok = true;
-    for (uint32_t i = 0; i < 3u && ok; i++) {
-        const uint64_t bytes = T * row_bytes[i];
-        ds4_gpu_tensor *view = ds4_gpu_tensor_view(cache[i], idx * row_bytes[i], bytes);
-        /* IEEE half and float share the all-zero representation. */
-        ok = view && bytes % sizeof(float) == 0 &&
-             ds4_gpu_tensor_fill_f32(view, 0.0f, bytes / sizeof(float));
-        ds4_gpu_tensor_free(view);
-    }
+    for (uint32_t i = 0; i < 3u && ok; i++) ok = qwen4_cache_zero_rows(cache[i], row_bytes[i], idx, T);
     const uint32_t first_block = idx / 4u, n_blocks_after = (idx + T) / 4u;
     if (ok && n_blocks_after > first_block) {
         /* An append may complete a block containing real, retained keys.
@@ -66435,7 +66469,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 }
 #endif
 #ifdef DS4_HAS_QWEN4_GPU
-static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail);
+static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail, bool full_ik);
 #endif
 
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
@@ -66453,7 +66487,7 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
         const bool tail = g->mtp_R && rows && g->mtp_tail_valid &&
             g->mtp_tail_pos == rows - 1u && g->mtp_pos >= rows - 1u;
         const uint32_t mtp_rows = tail ? rows - 1u : 0u;
-        bytes += qwen4_payload_tensor_bytes(rows, mtp_rows, tail);
+        bytes += qwen4_payload_tensor_bytes(rows, mtp_rows, tail, false);
         return bytes;
 #endif
     }
@@ -66600,7 +66634,12 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
 /* v3 stores the initialized MTP prefix (prepared or cold) and its pending
  * trunk row. Restoring a prefix preserves its actual cache contents. */
 #define DS4_QWEN4_PAYLOAD_V2  0x51573802u
-#define DS4_QWEN4_PAYLOAD_TAG 0x51573803u
+#define DS4_QWEN4_PAYLOAD_V3  0x51573803u
+/* v4 stores only the raw indexer-key rows of the open head block (rows % 4):
+ * every complete block is already pooled into block_key, which is all that
+ * reads those rows, and the live cache may be a ring that no longer holds them.
+ * v2/v3 files still load; their extra rows are skipped. */
+#define DS4_QWEN4_PAYLOAD_TAG 0x51573804u
 
 static uint64_t qwen4_payload_lin_state_bytes(void) {
     return (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM * DS4_N_LIN_HEAD_DIM * sizeof(float);
@@ -66615,6 +66654,10 @@ static uint64_t qwen4_payload_kv_bytes(uint32_t rows) {
 static uint64_t qwen4_payload_ik_bytes(uint32_t rows) {
     return (uint64_t)rows * DS4_N_INDEXER_HEAD_DIM * sizeof(float);
 }
+/* Raw indexer-key rows a checkpoint of n rows carries: v4 only the open block. */
+static uint32_t qwen4_payload_ik_rows(uint32_t n, bool full_ik) {
+    return full_ik ? n : n % 4u;
+}
 static uint64_t qwen4_payload_block_key_bytes(uint32_t rows) {
     return (uint64_t)(rows / 4u) * DS4_N_INDEXER_HEAD_DIM * 2u;
 }
@@ -66622,7 +66665,7 @@ static uint64_t qwen4_payload_ple_hist_bytes(void) {
     return (uint64_t)(DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM * DS4_N_EMBD * DS4_N_HC * sizeof(float);
 }
 
-static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail) {
+static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail, bool full_ik) {
     uint64_t bytes = 2u * sizeof(uint32_t);   /* canonical mtp_rows, tail present */
     if (tail) bytes += (uint64_t)DS4_N_EMBD * DS4_N_HC * sizeof(float);
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
@@ -66630,13 +66673,39 @@ static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, boo
             bytes += qwen4_payload_lin_state_bytes() + qwen4_payload_lin_hist_bytes();
         } else {
             const uint32_t n = ds4_qwen4_layer_is_nextn(il) ? mtp_rows : rows;
-            bytes += 2u * qwen4_payload_kv_bytes(n) + qwen4_payload_ik_bytes(n) + qwen4_payload_block_key_bytes(n);
+            bytes += 2u * qwen4_payload_kv_bytes(n) + qwen4_payload_ik_bytes(qwen4_payload_ik_rows(n, full_ik)) +
+                     qwen4_payload_block_key_bytes(n);
         }
     }
     bytes += qwen4_payload_ple_hist_bytes();
     bytes += (uint64_t)DS4_MAX_PLE_NGRAM * sizeof(uint32_t);
     bytes += sizeof(uint32_t) + (uint64_t)rows * 16u;   /* mrope delta + positions */
     return bytes;
+}
+
+/* The ik cache is indexed by pos % rows (it may be a ring): move the open
+ * block's rows one at a time so a wrap between them is handled. */
+static int qwen4_payload_write_ik(FILE *fp, const ds4_gpu_tensor *ik, uint32_t n,
+                                  uint8_t *buf, char *err, size_t errlen) {
+    const uint64_t rb = qwen4_payload_ik_bytes(1u), rows = ds4_gpu_tensor_bytes(ik) / rb;
+    for (uint32_t r = n - n % 4u; r < n; r++) {
+        if (payload_write_tensor_span(fp, ik, (uint64_t)r % rows * rb, rb, buf, DS4_SESSION_IO_CHUNK, err, errlen) != 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int qwen4_payload_read_ik(FILE *fp, ds4_gpu_tensor *ik, uint32_t n, bool full_ik,
+                                 uint8_t *buf, uint64_t *remaining, char *err, size_t errlen) {
+    const uint64_t rb = qwen4_payload_ik_bytes(1u), rows = ds4_gpu_tensor_bytes(ik) / rb;
+    const uint32_t head = n - n % 4u;
+    if (full_ik && payload_skip_bytes(fp, (uint64_t)head * rb, buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen) != 0)
+        return 1;
+    for (uint32_t r = head; r < n; r++) {
+        if (payload_read_tensor_span(fp, ik, (uint64_t)r % rows * rb, rb, buf, DS4_SESSION_IO_CHUNK,
+                                     remaining, err, errlen) != 0) return 1;
+    }
+    return 0;
 }
 
 static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
@@ -66705,8 +66774,7 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
                                            buf, DS4_SESSION_IO_CHUNK, err, errlen);
             if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_v_cache[il], 0, qwen4_payload_kv_bytes(n),
                                                         buf, DS4_SESSION_IO_CHUNK, err, errlen);
-            if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_ik_cache[il], 0, qwen4_payload_ik_bytes(n),
-                                                        buf, DS4_SESSION_IO_CHUNK, err, errlen);
+            if (rc == 0) rc = qwen4_payload_write_ik(fp, g->layer_ik_cache[il], n, buf, err, errlen);
             if (rc == 0) rc = payload_write_tensor_span(fp, g->layer_block_key[il], 0, qwen4_payload_block_key_bytes(n),
                                                         buf, DS4_SESSION_IO_CHUNK, err, errlen);
         }
@@ -66736,7 +66804,8 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
     const uint32_t rows = h[7];
     const bool legacy = h[12] == DS4_QWEN4_PAYLOAD_V2;
-    if ((!legacy && h[12] != DS4_QWEN4_PAYLOAD_TAG) || h[8] != DS4_N_LAYER || h[9] != DS4_N_HEAD_DIM ||
+    const bool full_ik = legacy || h[12] == DS4_QWEN4_PAYLOAD_V3;
+    if ((!full_ik && h[12] != DS4_QWEN4_PAYLOAD_TAG) || h[8] != DS4_N_LAYER || h[9] != DS4_N_HEAD_DIM ||
         h[10] != DS4_N_INDEXER_HEAD_DIM || h[11] != DS4_N_VOCAB || h[6] != DS4_N_EMBD * DS4_N_HC) {
         payload_set_err(err, errlen, "KV checkpoint was written by a different model family or shape");
         return 1;
@@ -66786,7 +66855,7 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
         payload_set_err(err, errlen, "KV checkpoint predictor prefix or pending row is invalid");
         rc = 1;
     }
-    if (!rc && *remaining != qwen4_payload_tensor_bytes(rows, mtp_rows, tail != 0) - 2u * sizeof(uint32_t)) {
+    if (!rc && *remaining != qwen4_payload_tensor_bytes(rows, mtp_rows, tail != 0, full_ik) - 2u * sizeof(uint32_t)) {
         payload_set_err(err, errlen, "Qwen3.8 checkpoint tensor lengths do not match its layout");
         rc = 1;
     }
@@ -66807,8 +66876,8 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
                                           buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
             if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_v_cache[il], 0, qwen4_payload_kv_bytes(n),
                                                        buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
-            if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_ik_cache[il], 0, qwen4_payload_ik_bytes(n),
-                                                       buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+            if (rc == 0) rc = qwen4_payload_read_ik(fp, g->layer_ik_cache[il], n, full_ik,
+                                                    buf, remaining, err, errlen);
             if (rc == 0) rc = payload_read_tensor_span(fp, g->layer_block_key[il], 0, qwen4_payload_block_key_bytes(n),
                                                        buf, DS4_SESSION_IO_CHUNK, remaining, err, errlen);
         }

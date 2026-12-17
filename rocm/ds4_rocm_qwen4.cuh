@@ -51,11 +51,11 @@ __global__ void attn_prep(float *qout, float *gate, __half *kc, __half *vc,
         const float *iq, const float *ik, const uint32_t *pos3,
         const float *gq, const float *gk, const float *giq,
         unsigned H, unsigned Hkv, unsigned D, unsigned Hi, unsigned Di,
-        unsigned pos0, float eps, rope_args rp) {
+        unsigned pos0, uint64_t ik_rows, float eps, rope_args rp) {
     const unsigned slot = blockIdx.x, t = blockIdx.y, pos = pos0 + t, lane = threadIdx.x;
     __shared__ float row[256];
     if (slot == H + Hkv + Hi) {
-        for (unsigned i = lane; i < Di; i += 32) ikc[(uint64_t)pos * Di + i] = ik[(uint64_t)t * Di + i];
+        for (unsigned i = lane; i < Di; i += 32) ikc[(uint64_t)pos % ik_rows * Di + i] = ik[(uint64_t)t * Di + i];
         return;
     }
     const bool isq = slot < H, isk = !isq && slot < H + Hkv;
@@ -83,13 +83,13 @@ __global__ void attn_prep(float *qout, float *gate, __half *kc, __half *vc,
 }
 
 __global__ void block_key(__half *out, const float *ik, const uint32_t *pos3,
-        const float *gamma, unsigned block0, unsigned ratio, unsigned D, float eps, rope_args rp) {
+        const float *gamma, unsigned block0, unsigned ratio, unsigned D, uint64_t ik_rows, float eps, rope_args rp) {
     const unsigned b = block0 + blockIdx.x, lane = threadIdx.x, npt = D / 32;
     __shared__ float row[128];
     float ss = 0, v[4];
     for (unsigned i = 0; i < npt; i++) {
         float a = 0;
-        for (unsigned t = 0; t < ratio; t++) a += ik[((uint64_t)b * ratio + t) * D + lane * npt + i];
+        for (unsigned t = 0; t < ratio; t++) a += ik[((uint64_t)b * ratio + t) % ik_rows * D + lane * npt + i];
         v[i] = a / ratio;
         ss += v[i] * v[i];
     }
@@ -2118,7 +2118,7 @@ extern "C" int ds4_gpu_qwen4_attn_prep_tensor(ds4_gpu_tensor *q, ds4_gpu_tensor 
         Di < 32 || Di > 128 || Di % 32 || nrot > 64 || nrot > D || nrot > Di || nrot % 2 ||
         (uint64_t)pos0 + T > cap || !tensor(q, qb) || !tensor(gate, qb) || !tensor(qg, qb * 2) ||
         !tensor(kp, kb) || !tensor(vp, kb) || !tensor(iq, ib) || !tensor(iqout, ib) ||
-        !tensor(ik, (uint64_t)T * Di * 4) || !tensor(ikc, (uint64_t)cap * Di * 4) ||
+        !tensor(ik, (uint64_t)T * Di * 4) || !tensor(ikc, (uint64_t)T * Di * 4) ||
         !tensor(kc, (uint64_t)cap * Hkv * D * 2) || !tensor(vc, (uint64_t)cap * Hkv * D * 2) ||
         !tensor(pos3, (uint64_t)cap * 16)) return 0;
     const char *gq = weight(map, size, qo, D * 4), *gk = weight(map, size, ko, D * 4), *giq = weight(map, size, io, Di * 4);
@@ -2127,7 +2127,7 @@ extern "C" int ds4_gpu_qwen4_attn_prep_tensor(ds4_gpu_tensor *q, ds4_gpu_tensor 
         (float *)gate->ptr, (__half *)kc->ptr, (__half *)vc->ptr, (float *)iqout->ptr, (float *)ikc->ptr,
         (const float *)qg->ptr, (const float *)kp->ptr, (const float *)vp->ptr, (const float *)iq->ptr,
         (const float *)ik->ptr, (const uint32_t *)pos3->ptr, (const float *)gq, (const float *)gk, (const float *)giq,
-        H, Hkv, D, Hi, Di, pos0, eps, rope(nrot, base));
+        H, Hkv, D, Hi, Di, pos0, ikc->bytes / ((uint64_t)Di * 4), eps, rope(nrot, base));
     return launched();
 }
 
@@ -2138,11 +2138,11 @@ extern "C" int ds4_gpu_qwen4_idx_block_key_tensor(ds4_gpu_tensor *out,
     using namespace qwen4_rocm;
     const uint64_t rows = (uint64_t)b0 + N;
     if (!N || !ratio || D < 32 || D > 128 || D % 32 || nrot > D || nrot > 64 || nrot % 2 ||
-        !tensor(out, rows * D * 2) || !tensor(ik, rows * ratio * D * 4) || !tensor(pos3, rows * ratio * 16)) return 0;
+        !tensor(out, rows * D * 2) || !tensor(ik, (uint64_t)N * ratio * D * 4) || !tensor(pos3, rows * ratio * 16)) return 0;
     const char *w = weight(map, size, off, D * 4);
     if (!w) return 0;
     block_key<<<N, 32, 0, 0>>>((__half *)out->ptr, (const float *)ik->ptr,
-        (const uint32_t *)pos3->ptr, (const float *)w, b0, ratio, D, eps, rope(nrot, base));
+        (const uint32_t *)pos3->ptr, (const float *)w, b0, ratio, D, ik->bytes / ((uint64_t)D * 4), eps, rope(nrot, base));
     return launched();
 }
 
