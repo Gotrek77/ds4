@@ -15,6 +15,11 @@ CUDA has streaming paths too, and ROCm supports GLM 5.2/5.3 streaming.
 Do not infer support for every model
 and tensor layout from the existence of the flag.
 
+[Mistral 5 Nano and Flash](MISTRAL5.md#ssd-streaming-on-nano-and-flash)
+support streaming on Metal, CUDA and ROCm. Use a local SSD. On Linux
+the expert reader tries direct I/O automatically and falls back to
+buffered reads if necessary.
+
 ## Start with the automatic budget
 
 ```sh
@@ -108,8 +113,24 @@ expert. As the file warms up we stop predicting. A wrong prediction can
 cost an extra read. Only the real router selects the six experts and their
 weights, in prefill and in generation.
 
+We can also start work on the six confirmed experts before the last read
+finishes. We submit the ones in memory together with the shared expert.
+As soon as both input matrices of another expert arrive, Metal can compute
+its activation while we read the output matrix. If several are ready we
+submit them together. Each result goes into its original slot, so the order
+in which the reads finish has no effect on the sum.
+
+If the first few experts in router order are in memory, we start the
+output projection too. We stop at the first missing expert, save each GPU
+lane's running sum and resume there once the remaining weights are ready.
+
 For comparisons, set `DS4_METAL_V41_SSD_LOOKAHEAD=0` to disable prediction
 or `DS4_METAL_V41_SSD_LOOKAHEAD=1` to force it during streamed decode.
+`DS4_METAL_DISABLE_V41_STREAM_PAIRS=1` disables the progressive dispatch.
+`DS4_METAL_STREAMING_EXPERT_SPLIT_PROFILE=1` shows how many groups we
+submitted per layer and how many leading slots ran the output projection
+early. Use `make test-v41-ssd-pairs V41_GGUF=path/to/model.gguf` to compare
+all the logits with and without progressive dispatch.
 `DS4_METAL_DISABLE_V41_DIRECT_PREFILL=1` uses the older memory-mapped
 layer reads. Unset the variables to restore the defaults.
 
