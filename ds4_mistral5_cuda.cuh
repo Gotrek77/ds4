@@ -259,7 +259,14 @@ static float *mmq_down_scratch(size_t need_bytes, cudaStream_t stream) {
     }
     size_t alloc_bytes = 4u * 1024u * 1024u;
     if (alloc_bytes < need_bytes) alloc_bytes = need_bytes;
-    if (g_ptr[dev]) { (void)cudaFree(g_ptr[dev]); g_ptr[dev] = NULL; g_cap[dev] = 0; }
+    if (g_ptr[dev]) {
+        /* Decode graphs capture the expert output pointer. A larger prefill
+         * can move it between requests, even in the same session. */
+        ds4_gpu_decode_graphs_invalidate();
+        (void)cudaFree(g_ptr[dev]);
+        g_ptr[dev] = NULL;
+        g_cap[dev] = 0;
+    }
     float *p = NULL;
     if (cudaMalloc(&p, alloc_bytes) != cudaSuccess || !p) { (void)cudaGetLastError(); return NULL; }
     g_ptr[dev] = p;
@@ -1940,8 +1947,10 @@ __global__ void vis_rotate(float2 *q, float2 *k, const float *cs, const float *s
 
 __global__ void vis_attend(float4 *out, const float4 *q, const float4 *k, const float4 *v,
                             unsigned rows, unsigned heads) {
-    unsigned i = blockIdx.x * 32 + threadIdx.x;
-    unsigned h = blockIdx.x % heads;
+    unsigned h = blockIdx.y;
+    unsigned row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= rows) return;
+    unsigned i = (row * heads + h) * 32 + threadIdx.x;
     float4 a = q[i], acc = make_float4(0,0,0,0);
     float mx = -INFINITY, den = 0;
     for (unsigned j = 0; j < rows; j++) {
@@ -1972,7 +1981,16 @@ extern "C" int ds4_gpu_m5_vision_attention_tensor(
     m5_gpu::vis_rotate<<<rows*heads,64,0,cuda_decode_stream()>>>(
         (float2 *)q->ptr, (float2 *)k->ptr, (const float *)cosine->ptr, (const float *)sine->ptr, heads);
     if (!m5_gpu::ok_launch("Mistral vision RoPE")) return 0;
-    m5_gpu::vis_attend<<<rows*heads,32,0,cuda_decode_stream()>>>(
+    /* Neighbouring queries in the same head read the same K and V rows.
+     * Group them so they can share cache lines. On Strix Halo the old
+     * per-patch layout could time out the GPU on a single large image. */
+#ifdef __HIP_PLATFORM_AMD__
+    const unsigned queries = 32;
+#else
+    const unsigned queries = 8;
+#endif
+    const dim3 grid((rows + queries - 1) / queries, heads);
+    m5_gpu::vis_attend<<<grid,dim3(32, queries),0,cuda_decode_stream()>>>(
         (float4 *)out->ptr, (const float4 *)q->ptr, (const float4 *)k->ptr, (const float4 *)v->ptr,
         rows, heads);
     return m5_gpu::ok_launch("Mistral vision attention");
