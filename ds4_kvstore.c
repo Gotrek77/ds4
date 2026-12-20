@@ -44,10 +44,11 @@
  * the workload still resembles the one that produced those hits. */
 #define KV_CACHE_MIN_EFFECTIVE_HITS 0.01
 /* A continued checkpoint that is a strict prefix of the incoming store is a
- * routine waypoint on the same path. Keep recent hits meaningful, but make
- * never-hit or stale waypoints cheap victims while pre-evicting for the new
- * store. */
-#define KV_CACHE_CONTINUED_PREFIX_MIN_FACTOR 0.05
+ * routine waypoint on the same path, so it goes before comparable entries of the
+ * same age. Do not make it nearly free: when the client drops old reasoning the
+ * next prompt leaves the live path, and only an earlier waypoint can be resumed.
+ * At 0.4 a fresh waypoint outlives a never-hit anchor unused for over a day. */
+#define KV_CACHE_CONTINUED_PREFIX_MIN_FACTOR 0.4
 #define KV_CACHE_CONTINUED_PREFIX_HIT_FACTOR 0.45
 /* Cold/evict/shutdown checkpoints are intentional anchors, not just automatic
  * waypoints in a single growing conversation. Give them a soft prior so they
@@ -543,16 +544,16 @@ double ds4_kvstore_entry_eviction_score(
         const ds4_kvstore_eviction_context *incoming) {
     if (!e || e->file_size == 0) return 0.0;
     (void)live;
-    double effective_hits = (double)e->hits;
+    /* An entry without timestamps counts as unused since the epoch. */
     uint64_t used_at = e->last_used ? e->last_used : e->created_at;
-    if (used_at == 0) {
-        effective_hits = 0.0;
-    } else if (now > used_at) {
-        double elapsed = (double)(now - used_at);
-        effective_hits *= exp2(-elapsed / (double)DS4_KVSTORE_HIT_HALF_LIFE_SECONDS);
-        if (effective_hits < KV_CACHE_MIN_EFFECTIVE_HITS) effective_hits = 0.0;
-    }
-    double score = (effective_hits + 1.0) *
+    double half_lives = now > used_at ?
+        (double)(now - used_at) / (double)DS4_KVSTORE_HIT_HALF_LIFE_SECONDS : 0.0;
+    double effective_hits = (double)e->hits * exp2(-half_lives);
+    if (effective_hits < KV_CACHE_MIN_EFFECTIVE_HITS) effective_hits = 0.0;
+    /* The base value ages too, but hyperbolically: old entries keep their
+     * relative order instead of all collapsing to zero. */
+    double freshness = 1.0 / (1.0 + half_lives);
+    double score = (effective_hits + freshness) *
                    (double)e->tokens / (double)e->file_size;
     if (kv_cache_reason_is_anchor(e->reason))
         score *= KV_CACHE_ANCHOR_REASON_SCORE_FACTOR;

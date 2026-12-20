@@ -22499,6 +22499,59 @@ static void test_kv_cache_eviction_keeps_smaller_context_prefix(void) {
     rmdir(dir);
 }
 
+static void test_kv_cache_eviction_keeps_fresh_waypoint_over_stale_anchor(void) {
+    /* A conversation that leaves its live path (for example when the client
+     * drops old reasoning) can only resume from an earlier waypoint.  Anchors
+     * nobody used for days must not push that waypoint out. */
+    char tmpl[] = "/tmp/ds4-kv-waypoint-evict-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    const char *waypoint_text = "system: hello world";
+    const char *incoming_text = "system: hello world\nuser: prompt";
+    const char *anchor_sha = "1111111111111111111111111111111111111111";
+    const uint64_t stale = (uint64_t)time(NULL) - 12u * KV_CACHE_HIT_HALF_LIFE_SECONDS;
+    test_kv_text_stub_file(dir, waypoint_text, KV_REASON_CONTINUED, 2048, 2048);
+    test_kv_stub_file(dir, anchor_sha, KV_REASON_EVICT, 2048, 0, stale, 2048);
+
+    char waypoint_sha[41], waypoint_name[44], anchor_name[44];
+    sha1_bytes_hex(waypoint_text, strlen(waypoint_text), waypoint_sha);
+    snprintf(waypoint_name, sizeof(waypoint_name), "%.40s.kv", waypoint_sha);
+    snprintf(anchor_name, sizeof(anchor_name), "%.40s.kv", anchor_sha);
+    char *waypoint_path = path_join(dir, waypoint_name);
+    char *anchor_path = path_join(dir, anchor_name);
+    TEST_ASSERT(ds4_kvstore_touch_file(waypoint_path, 0));
+
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.dir = xstrdup(dir);
+    kc.opt = kv_cache_default_options();
+    uint64_t incoming_bytes =
+        KV_CACHE_FIXED_HEADER + 4u + strlen(incoming_text) + 2048u;
+    kc.budget_bytes =
+        incoming_bytes + KV_CACHE_FIXED_HEADER + 4u + strlen(waypoint_text) + 2048u;
+    ds4_kvstore_eviction_context incoming = {
+        .text = incoming_text,
+        .text_len = strlen(incoming_text),
+        .model_id = 0,
+        .quant_bits = 2,
+        .ctx_size = 32768,
+        .reject_different_quant = false,
+    };
+    kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
+
+    TEST_ASSERT(access(waypoint_path, F_OK) == 0);
+    TEST_ASSERT(access(anchor_path, F_OK) != 0);
+
+    kv_cache_close(&kc);
+    unlink(waypoint_path);
+    unlink(anchor_path);
+    free(waypoint_path);
+    free(anchor_path);
+    rmdir(dir);
+}
+
 static void test_kv_cache_eviction_score_decays_stale_hits(void) {
     /* stale: lower tokens-per-byte (e.g. tool-heavy prompt) but boosted by
      * 10 hits well in the past.  fresh: higher tokens-per-byte and zero hits,
@@ -22512,8 +22565,7 @@ static void test_kv_cache_eviction_score_decays_stale_hits(void) {
     double f_on = kv_entry_eviction_score(&fresh, NULL, now, NULL);
     TEST_ASSERT(s_on < f_on);
 
-    /* A fresh entry's score never decays below its (0+1) * tokens/size floor,
-     * regardless of how old another entry's hit history is. */
+    /* An entry used just now scores its full (0+1) * tokens/size base value. */
     TEST_ASSERT(f_on == 1.0 * (double)fresh.tokens / (double)fresh.file_size);
 }
 
@@ -23421,6 +23473,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_ignores_oversize_incoming();
     test_kv_cache_eviction_prefers_superseded_continued_prefix();
     test_kv_cache_eviction_keeps_smaller_context_prefix();
+    test_kv_cache_eviction_keeps_fresh_waypoint_over_stale_anchor();
     test_kv_cache_eviction_score_decays_stale_hits();
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
