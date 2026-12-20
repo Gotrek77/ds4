@@ -48,14 +48,15 @@
  * routine waypoint on the same path, so it goes before comparable entries of the
  * same age. Do not make it nearly free: when the client drops old reasoning the
  * next prompt leaves the live path, and only an earlier waypoint can be resumed.
- * At 0.4 a fresh waypoint outlives a never-hit anchor unused for over a day. */
-#define KV_CACHE_CONTINUED_PREFIX_MIN_FACTOR 0.4
-#define KV_CACHE_CONTINUED_PREFIX_HIT_FACTOR 0.45
-/* Cold/evict/shutdown checkpoints are intentional anchors, not just automatic
+ * The hit part restores the full value of waypoints that were really used. */
+#define KV_CACHE_CONTINUED_PREFIX_MIN_FACTOR 0.8
+#define KV_CACHE_CONTINUED_PREFIX_HIT_FACTOR 0.2
+/* Cold/shutdown checkpoints are intentional anchors, not just automatic
  * waypoints in a single growing conversation. Give them a soft prior so they
  * survive comparable continued entries, while still allowing pressure and poor
- * density to evict them. */
-#define KV_CACHE_ANCHOR_REASON_SCORE_FACTOR 2.0
+ * density to evict them. Snapshots of a switched-out session (evict) get no
+ * prior: they are large, and after a diverging prompt their tail is dead. */
+#define KV_CACHE_ANCHOR_REASON_SCORE_FACTOR 3.5
 
 typedef struct {
     char *ptr;
@@ -534,7 +535,6 @@ static bool kv_cache_incoming_supersedes_continued(
 
 static bool kv_cache_reason_is_anchor(uint8_t reason) {
     return reason == DS4_KVSTORE_REASON_COLD ||
-           reason == DS4_KVSTORE_REASON_EVICT ||
            reason == DS4_KVSTORE_REASON_SHUTDOWN;
 }
 

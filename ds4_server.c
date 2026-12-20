@@ -22618,6 +22618,27 @@ static void test_kv_cache_eviction_keeps_fresh_waypoint_over_stale_anchor(void) 
     rmdir(dir);
 }
 
+static void test_kv_cache_eviction_keeps_fresh_waypoint_over_old_snapshot(void) {
+    /* Same age: a waypoint of the growing conversation beats the snapshot of a
+     * session that was switched out two hours earlier and never resumed. */
+    const uint64_t now = 100000u;
+    const char *text = "system: hello world\nuser: prompt";
+    const size_t prefix = strlen("system: hello world");
+    kv_entry waypoint = {.tokens = 2048, .file_size = 4096, .last_used = now,
+                         .reason = KV_REASON_CONTINUED, .text_bytes = prefix,
+                         .ctx_size = 32768};
+    kv_entry snapshot = {.tokens = 2048, .file_size = 4096,
+                         .last_used = now - 2u * 3600u, .reason = KV_REASON_EVICT};
+    sha1_bytes_hex(text, prefix, waypoint.sha);
+    ds4_kvstore_eviction_context incoming = {
+        .text = text, .text_len = strlen(text), .ctx_size = 32768,
+    };
+    double plain = kv_entry_eviction_score(&waypoint, NULL, now, NULL);
+    double superseded = kv_entry_eviction_score(&waypoint, NULL, now, &incoming);
+    TEST_ASSERT(superseded < plain);
+    TEST_ASSERT(superseded > kv_entry_eviction_score(&snapshot, NULL, now, &incoming));
+}
+
 static void test_kv_cache_eviction_score_decays_stale_hits(void) {
     /* stale: lower tokens-per-byte (e.g. tool-heavy prompt) but boosted by
      * 10 hits well in the past.  fresh: higher tokens-per-byte and zero hits,
@@ -23541,6 +23562,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_prefers_superseded_continued_prefix();
     test_kv_cache_eviction_keeps_smaller_context_prefix();
     test_kv_cache_eviction_keeps_fresh_waypoint_over_stale_anchor();
+    test_kv_cache_eviction_keeps_fresh_waypoint_over_old_snapshot();
     test_kv_cache_eviction_score_decays_stale_hits();
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
