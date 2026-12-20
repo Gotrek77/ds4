@@ -48,17 +48,21 @@
 /* Disk-hit counts are evidence that a checkpoint was useful, but only while
  * the workload still resembles the one that produced those hits. */
 #define KV_CACHE_MIN_EFFECTIVE_HITS 0.01
+/* A waypoint of the running conversation has no hits until the conversation
+ * leaves its live path. One old hit must not outweigh that: count each hit as a
+ * fraction of the value of an entry stored just now. */
+#define KV_CACHE_HIT_WEIGHT 0.25
 /* A continued checkpoint that is a strict prefix of the incoming store is a
- * routine waypoint on the same path, so it goes before comparable entries of the
- * same age. Do not make it nearly free: when the client drops old reasoning the
- * next prompt leaves the live path, and only an earlier waypoint can be resumed.
- * The hit part restores the full value of waypoints that were really used. */
+ * routine waypoint on the same path, so it goes before comparable entries, but
+ * only once it has aged: when the client drops old reasoning the next prompt
+ * leaves the live path, and only an earlier waypoint can be resumed. The second
+ * part restores the full value of waypoints that are fresh or really used. */
 #define KV_CACHE_CONTINUED_PREFIX_MIN_FACTOR 0.8
 #define KV_CACHE_CONTINUED_PREFIX_HIT_FACTOR 0.2
-/* Cold/shutdown checkpoints are intentional anchors, not just automatic
+/* Cold checkpoints are intentional anchors, not just automatic
  * waypoints in a single growing conversation. Give them a soft prior so they
  * survive comparable continued entries, while still allowing pressure and poor
- * density to evict them. Snapshots of a switched-out session (evict) get no
+ * density to evict them. Snapshots of a whole session (evict, shutdown) get no
  * prior: they are large, and after a diverging prompt their tail is dead. */
 #define KV_CACHE_ANCHOR_REASON_SCORE_FACTOR 3.5
 
@@ -538,8 +542,7 @@ static bool kv_cache_incoming_supersedes_continued(
 }
 
 static bool kv_cache_reason_is_anchor(uint8_t reason) {
-    return reason == DS4_KVSTORE_REASON_COLD ||
-           reason == DS4_KVSTORE_REASON_SHUTDOWN;
+    return reason == DS4_KVSTORE_REASON_COLD;
 }
 
 double ds4_kvstore_entry_eviction_score(
@@ -558,13 +561,14 @@ double ds4_kvstore_entry_eviction_score(
     /* The base value ages too, but hyperbolically: old entries keep their
      * relative order instead of all collapsing to zero. */
     double freshness = 1.0 / (1.0 + half_lives);
-    double score = (effective_hits + freshness) *
+    double score = (KV_CACHE_HIT_WEIGHT * effective_hits + freshness) *
                    (double)e->tokens / (double)e->file_size;
     if (kv_cache_reason_is_anchor(e->reason))
         score *= KV_CACHE_ANCHOR_REASON_SCORE_FACTOR;
     if (kv_cache_incoming_supersedes_continued(e, incoming)) {
         double h = effective_hits > 0.0 ?
             effective_hits / (effective_hits + 1.0) : 0.0;
+        if (freshness > h) h = freshness;
         score *= KV_CACHE_CONTINUED_PREFIX_MIN_FACTOR +
                  KV_CACHE_CONTINUED_PREFIX_HIT_FACTOR * h;
     }

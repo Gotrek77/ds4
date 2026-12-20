@@ -22815,8 +22815,38 @@ static void test_kv_cache_eviction_keeps_fresh_waypoint_over_old_snapshot(void) 
     };
     double plain = kv_entry_eviction_score(&waypoint, NULL, now, NULL);
     double superseded = kv_entry_eviction_score(&waypoint, NULL, now, &incoming);
-    TEST_ASSERT(superseded < plain);
+    TEST_ASSERT(superseded == plain);
     TEST_ASSERT(superseded > kv_entry_eviction_score(&snapshot, NULL, now, &incoming));
+
+    /* Being superseded costs value only as the waypoint ages. */
+    const uint64_t later = now + 4u * KV_CACHE_HIT_HALF_LIFE_SECONDS;
+    TEST_ASSERT(kv_entry_eviction_score(&waypoint, NULL, later, &incoming) <
+                kv_entry_eviction_score(&waypoint, NULL, later, NULL));
+}
+
+static void test_kv_cache_eviction_keeps_live_waypoint_under_pressure(void) {
+    /* Seen with a 264K-token agent chat and a 64 GiB budget: the chat's own
+     * 16-minute-old waypoint was evicted before another chat's checkpoint read
+     * once hours ago and before the snapshot written by a server restart. */
+    const uint64_t now = 100000u;
+    const char *text = "system: hello world\nuser: prompt";
+    const size_t prefix = strlen("system: hello world");
+    kv_entry waypoint = {.tokens = 2048, .file_size = 4096,
+                         .last_used = now - 16u * 60u,
+                         .reason = KV_REASON_CONTINUED, .text_bytes = prefix,
+                         .ctx_size = 32768};
+    kv_entry other_chat = {.tokens = 2048, .hits = 1, .file_size = 4096,
+                           .last_used = now - 4u * 3600u,
+                           .reason = KV_REASON_CONTINUED};
+    kv_entry restart = {.tokens = 2048, .file_size = 4096,
+                        .last_used = now - 3600u, .reason = KV_REASON_SHUTDOWN};
+    sha1_bytes_hex(text, prefix, waypoint.sha);
+    ds4_kvstore_eviction_context incoming = {
+        .text = text, .text_len = strlen(text), .ctx_size = 32768,
+    };
+    double live = kv_entry_eviction_score(&waypoint, NULL, now, &incoming);
+    TEST_ASSERT(live > kv_entry_eviction_score(&other_chat, NULL, now, &incoming));
+    TEST_ASSERT(live > kv_entry_eviction_score(&restart, NULL, now, &incoming));
 }
 
 static void test_kv_cache_eviction_score_decays_stale_hits(void) {
@@ -23746,6 +23776,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_keeps_smaller_context_prefix();
     test_kv_cache_eviction_keeps_fresh_waypoint_over_stale_anchor();
     test_kv_cache_eviction_keeps_fresh_waypoint_over_old_snapshot();
+    test_kv_cache_eviction_keeps_live_waypoint_under_pressure();
     test_kv_cache_eviction_score_decays_stale_hits();
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
