@@ -5829,34 +5829,23 @@ static bool send_all(int fd, const void *p, size_t n) {
     return true;
 }
 
-static void json_escape(buf *b, const char *s) {
-    buf_putc(b, '"');
-    for (; *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') {
-            buf_putc(b, '\\');
-            buf_putc(b, (char)c);
-        } else if (c == '\n') {
-            buf_puts(b, "\\n");
-        } else if (c == '\r') {
-            buf_puts(b, "\\r");
-        } else if (c == '\t') {
-            buf_puts(b, "\\t");
-        } else if (c < 0x20) {
-            buf_printf(b, "\\u%04x", (unsigned)c);
-        } else {
-            buf_putc(b, (char)c);
-        }
+/* Length of the valid UTF-8 sequence at s, or 0 (RFC 3629: no overlong forms,
+ * no surrogates, nothing above U+10FFFF). */
+static size_t utf8_valid_len(const char *s, size_t n) {
+    const unsigned char *u = (const unsigned char *)s;
+    const size_t len = (size_t)utf8_expected_len(u[0]);
+    if (len == 1) return u[0] < 0x80 ? 1 : 0;
+    if (n < len) return 0;
+    for (size_t i = 1; i < len; i++) {
+        if ((u[i] & 0xc0) != 0x80) return 0;
     }
-    buf_putc(b, '"');
+    if ((u[0] == 0xe0 && u[1] < 0xa0) || (u[0] == 0xed && u[1] > 0x9f) ||
+        (u[0] == 0xf0 && u[1] < 0x90) || (u[0] == 0xf4 && u[1] > 0x8f)) return 0;
+    return len;
 }
 
-static void json_escape_n(buf *b, const char *s, size_t n) {
-    char *tmp = xstrndup(s ? s : "", n);
-    json_escape(b, tmp);
-    free(tmp);
-}
-
+/* Sampled text can hold bytes that are not UTF-8.  Replace them with U+FFFD:
+ * one raw byte would make the whole JSON document undecodable. */
 static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -5871,10 +5860,30 @@ static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
             buf_puts(b, "\\t");
         } else if (c < 0x20) {
             buf_printf(b, "\\u%04x", (unsigned)c);
-        } else {
+        } else if (c < 0x80) {
             buf_putc(b, (char)c);
+        } else {
+            const size_t len = utf8_valid_len(s + i, n - i);
+            if (len) {
+                buf_append(b, s + i, len);
+                i += len - 1;
+            } else {
+                buf_puts(b, "\xef\xbf\xbd");
+            }
         }
     }
+}
+
+static void json_escape(buf *b, const char *s) {
+    buf_putc(b, '"');
+    json_escape_fragment_n(b, s, strlen(s));
+    buf_putc(b, '"');
+}
+
+static void json_escape_n(buf *b, const char *s, size_t n) {
+    char *tmp = xstrndup(s ? s : "", n);
+    json_escape(b, tmp);
+    free(tmp);
 }
 
 #define DS4_DSML "｜DSML｜"
@@ -18365,6 +18374,42 @@ static void test_openai_tool_stream_handles_multiple_calls(void) {
     close(sv[1]);
 }
 
+/* A model can sample a broken character.  One raw byte makes the whole JSON
+ * event undecodable, and strict clients then drop the turn. */
+static void test_json_escape_replaces_invalid_utf8(void) {
+#define BAD "\xef\xbf\xbd"
+    static const struct { const char *in, *out; } cases[] = {
+        {"A-Z\xc3\x80-\xc5" "8", "A-Z\xc3\x80-" BAD "8"},           /* lead without continuation */
+        {"\xc5\xb8 \xe2\x82\xac \xf0\x9f\x9a\xa9", "\xc5\xb8 \xe2\x82\xac \xf0\x9f\x9a\xa9"},
+        {"\xed\x9f\xbf\xee\x80\x80\xf4\x8f\xbf\xbf", "\xed\x9f\xbf\xee\x80\x80\xf4\x8f\xbf\xbf"},
+        {"a\x80z", "a" BAD "z"},                                    /* stray continuation */
+        {"\xc0\xaf", BAD BAD},                                      /* overlong */
+        {"\xe0\x80\x80", BAD BAD BAD},
+        {"\xf0\x80\x80\x80", BAD BAD BAD BAD},
+        {"\xed\xa0\x80", BAD BAD BAD},                              /* surrogate */
+        {"\xf4\x90\x80\x80", BAD BAD BAD BAD},                      /* above U+10FFFF */
+        {"x\xf0\x9f\x9a", "x" BAD BAD BAD},                         /* truncated */
+        {"\xc5\"\n", BAD "\\\"\\n"},                                /* escapes still apply */
+    };
+#undef BAD
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        buf fragment = {0}, quoted = {0}, expected = {0};
+        json_escape_fragment_n(&fragment, cases[i].in, strlen(cases[i].in));
+        json_escape(&quoted, cases[i].in);
+        buf_printf(&expected, "\"%s\"", cases[i].out);
+        TEST_ASSERT(!strcmp(fragment.ptr, cases[i].out));
+        TEST_ASSERT(!strcmp(quoted.ptr, expected.ptr));
+        buf_free(&fragment);
+        buf_free(&quoted);
+        buf_free(&expected);
+    }
+    /* Never read past the fragment to complete a character. */
+    buf cut = {0};
+    json_escape_fragment_n(&cut, "\xc5\xb8", 1);
+    TEST_ASSERT(!strcmp(cut.ptr, "\xef\xbf\xbd"));
+    buf_free(&cut);
+}
+
 static void test_streaming_holds_partial_utf8(void) {
     const char partial[] = {'A', ' ', (char)0xf0, (char)0x9f, 0};
     const char complete[] = {'A', ' ', (char)0xf0, (char)0x9f,
@@ -23610,6 +23655,7 @@ static void ds4_server_unit_tests_run(void) {
     test_openai_tool_stream_preserves_literal_entities();
     test_openai_tool_stream_holds_partial_utf8_arguments();
     test_openai_tool_stream_handles_multiple_calls();
+    test_json_escape_replaces_invalid_utf8();
     test_streaming_holds_partial_utf8();
     test_parse_short_dsml_and_canonical_suffix();
     test_parse_glm_tool_call_message();
