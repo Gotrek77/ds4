@@ -41,6 +41,10 @@
 #define KV_CACHE_DEFAULT_BOUNDARY_TRIM_TOKENS 32
 #define KV_CACHE_DEFAULT_BOUNDARY_ALIGN_TOKENS 2048
 #define KV_CACHE_DEFAULT_CONTINUED_INTERVAL_TOKENS 10000
+/* Every file holds the whole prefix, so a fixed interval writes quadratically
+ * more data as the context grows.  Keep at least 1/8 of the prefix between two
+ * continued checkpoints: the prefill repeated after a miss stays proportional. */
+#define KV_CACHE_CONTINUED_GAP_DIVISOR 8
 /* Disk-hit counts are evidence that a checkpoint was useful, but only while
  * the workload still resembles the one that produced those hits. */
 #define KV_CACHE_MIN_EFFECTIVE_HITS 0.01
@@ -747,12 +751,18 @@ static int kv_cache_continued_step(const ds4_kvstore *kc) {
     return step;
 }
 
+static bool kv_cache_continued_gap_reached(const ds4_kvstore *kc, int tokens) {
+    return tokens - kc->continued_last_store_tokens >=
+           tokens / KV_CACHE_CONTINUED_GAP_DIVISOR;
+}
+
 int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens) {
     const int step = kv_cache_continued_step(kc);
     if (step <= 0) return 0;
     if (live_tokens < kc->opt.min_tokens) return 0;
     if (live_tokens % step != 0) return 0;
     if (live_tokens <= kc->continued_last_store_tokens) return 0;
+    if (!kv_cache_continued_gap_reached(kc, live_tokens)) return 0;
     return live_tokens;
 }
 
@@ -767,6 +777,8 @@ int ds4_kvstore_next_continued_frontier(const ds4_kvstore *kc,
     if (f < kc->opt.min_tokens) {
         f = (((long long)kc->opt.min_tokens + step - 1) / step) * step;
     }
+    while (f < to_tokens && f <= INT_MAX &&
+           !kv_cache_continued_gap_reached(kc, (int)f)) f += step;
     if (f >= to_tokens || f > INT_MAX) return 0;
     return (int)f;
 }

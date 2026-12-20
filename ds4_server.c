@@ -21990,6 +21990,29 @@ static void test_kv_cache_next_continued_frontier(void) {
     TEST_ASSERT(ds4_kvstore_next_continued_frontier(&kc, 0, 68208) == 0);
 }
 
+static void test_kv_cache_continued_gap_grows_with_context(void) {
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.opt = kv_cache_default_options();
+
+    /* Up to 8 intervals every frontier is kept. */
+    kc.continued_last_store_tokens = 71680;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 81920) == 81920);
+    TEST_ASSERT(ds4_kvstore_next_continued_frontier(&kc, 75000, 90000) == 81920);
+
+    /* Beyond that the gap is at least 1/8 of the prefix, still on frontiers. */
+    kc.continued_last_store_tokens = 163840;
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 174080) == 0);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 184320) == 0);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 194560) == 194560);
+    TEST_ASSERT(ds4_kvstore_next_continued_frontier(&kc, 170000, 190000) == 0);
+    TEST_ASSERT(ds4_kvstore_next_continued_frontier(&kc, 170000, 200000) == 194560);
+
+    /* A long prefill whose last store is far behind stops at the next one. */
+    kc.continued_last_store_tokens = 10240;
+    TEST_ASSERT(ds4_kvstore_next_continued_frontier(&kc, 300000, 400000) == 307200);
+}
+
 static void test_kv_cache_cold_store_suppresses_duplicate_continued_boundary(void) {
     kv_disk_cache kc = {0};
     kc.enabled = true;
@@ -23549,6 +23572,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_chat_anchor_ignores_multiturn_tail();
     test_kv_cache_continued_uses_aligned_frontiers();
     test_kv_cache_next_continued_frontier();
+    test_kv_cache_continued_gap_grows_with_context();
     test_kv_cache_cold_store_suppresses_duplicate_continued_boundary();
     test_kv_cache_file_size_must_fit_budget();
     test_sha1_bytes_hex_matches_known_vector();
