@@ -11540,20 +11540,25 @@ static void kv_cache_slot_restore_suppressed(server_slot *slot,
     }
 }
 
+/* A checkpoint whose prefill failed may be unusable, so drop it: otherwise every
+ * request would load it again.  An interrupted prefill says nothing about the
+ * file: the client went away or the server is stopping, and the retry needs it. */
 static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
-                                                const char *path) {
+                                                const char *path, int sync_rc) {
     if (!s || !slot || !path) return;
-    pthread_mutex_lock(&s->kv_mu);
-    if (unlink(path) == 0) {
-        server_log(DS4_LOG_KVCACHE,
-                   "ds4-server: kv cache discarded reason=prefill-failed file=%s",
-                   path);
-    } else if (errno != ENOENT) {
-        server_log(DS4_LOG_WARNING,
-                   "ds4-server: kv cache failed to discard prefill-failed file=%s: %s",
-                   path, strerror(errno));
+    if (sync_rc != DS4_SESSION_SYNC_INTERRUPTED) {
+        pthread_mutex_lock(&s->kv_mu);
+        if (unlink(path) == 0) {
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: kv cache discarded reason=prefill-failed file=%s",
+                       path);
+        } else if (errno != ENOENT) {
+            server_log(DS4_LOG_WARNING,
+                       "ds4-server: kv cache failed to discard prefill-failed file=%s: %s",
+                       path, strerror(errno));
+        }
+        pthread_mutex_unlock(&s->kv_mu);
     }
-    pthread_mutex_unlock(&s->kv_mu);
     slot->continued_last_store_tokens = 0;
     pthread_mutex_lock(&s->inference_mu);
     ds4_session_invalidate(slot->session);
@@ -13955,14 +13960,17 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     {
         ds4_tokens prefix = {0};
         tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
-        if (server_session_sync(s, slot, &prefix, err, sizeof(err)) != 0) {
+        const int prefix_sync_rc =
+            server_session_sync(s, slot, &prefix, err, sizeof(err));
+        if (prefix_sync_rc != 0) {
             ds4_tokens_free(&prefix);
             ds4_tokens_free(&effective_prompt);
             ds4_session_set_progress(slot->session, NULL, NULL);
             ds4_session_set_display_progress(slot->session, NULL, NULL);
             kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                              cold_store_len);
-            kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
+            kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path,
+                                               prefix_sync_rc);
             free(disk_cache_path);
             if (job_cancelled(j)) {
                 request_live_state_clear(s, slot);
@@ -13996,7 +14004,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         ds4_session_set_display_progress(slot->session, NULL, NULL);
         kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                          cold_store_len);
-        kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
+        kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path,
+                                           prompt_sync_rc);
         free(disk_cache_path);
         if (job_cancelled(j)) {
             request_live_state_clear(s, slot);
@@ -22515,6 +22524,36 @@ static void test_kv_tool_map_restores_before_prompt_render(void) {
     rmdir(dir);
 }
 
+static void test_kv_cache_keeps_checkpoint_of_interrupted_prefill(void) {
+    char tmpl[] = "/tmp/ds4-kv-interrupted-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    char *path = path_join(dir, "checkpoint.kv");
+    FILE *fp = fopen(path, "wb");
+    TEST_ASSERT(fp != NULL);
+    if (fp) fclose(fp);
+
+    server s = {0};
+    server_slot slot = {.continued_last_store_tokens = 4096};
+    pthread_mutex_init(&s.kv_mu, NULL);
+    pthread_mutex_init(&s.inference_mu, NULL);
+
+    kv_cache_discard_failed_disk_entry(&s, &slot, path,
+                                       DS4_SESSION_SYNC_INTERRUPTED);
+    TEST_ASSERT(access(path, F_OK) == 0);
+    TEST_ASSERT(slot.continued_last_store_tokens == 0);
+
+    kv_cache_discard_failed_disk_entry(&s, &slot, path, 1);
+    TEST_ASSERT(access(path, F_OK) != 0);
+
+    pthread_mutex_destroy(&s.inference_mu);
+    pthread_mutex_destroy(&s.kv_mu);
+    unlink(path);
+    free(path);
+    rmdir(dir);
+}
+
 static void test_kv_cache_eviction_values_fresh_snapshots(void) {
     char tmpl[] = "/tmp/ds4-kv-evict-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -23768,6 +23807,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_lookup_uses_longest_text_prefix();
     test_kv_cache_lookup_rejects_wrong_model();
     test_kv_cache_lookup_rejects_stale_payload_abi();
+    test_kv_cache_keeps_checkpoint_of_interrupted_prefill();
     test_kv_cache_eviction_values_fresh_snapshots();
     test_kv_cache_eviction_prefers_anchor_reason();
     test_kv_cache_eviction_makes_room_before_store();
