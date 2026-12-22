@@ -46,4 +46,4 @@ Data: 2026-12-17. Piano: `LOG_Sviluppo/2026-12-17-r12-ik-cache-ring.md`. Formato
 - Metal: ring non attivo, quindi nessun guadagno. Il codice condiviso (payload v4, cold path) passa anche da lì con `righe = ctx`; non compilato né provato.
 - Le prove di velocità sono una corsa per braccio.
 
-Dati: `gx10:/mnt/data/ds4test/r12/` (log, csv, dump dei logit, risposte del server).
+Dati: `gx10:/mnt/data/ds4test/r12/` cancellati il 2026-12-22 (pulizia disco). Restano i risultati in questo README e 4 script in `gx10-scripts/`; log, csv e dump dei logit sono persi.
